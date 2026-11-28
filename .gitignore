@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+out.mp4
+out.gif
+*.spec.json
+v.json
+.DS_Store
