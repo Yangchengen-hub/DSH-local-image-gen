@@ -43,7 +43,7 @@ echo '{"gen":"plasma","palette":"aurora","w":480,"h":480,"fps":24,"duration":5}'
 python3 vidtool.py v.json -o x.mp4      # 加 --preview 12 先试渲
 ```
 
-**35 个生成器**
+**39 个生成器**
 
 自然类：`plasma`（域扭曲极光）、`nebula`（星云）、`bokeh`（散景光斑）、`liquid`（流体+高光）、`marble`（大理石）、`ink`（水墨+飞白）、`terrain`（2.5D 地形）、`topo`（等高线）
 
@@ -57,7 +57,9 @@ python3 vidtool.py v.json -o x.mp4      # 加 --preview 12 先试渲
 
 3D / 版式类：`raytrace`（真光线追踪）、`city`（程序化城市）、`poster`（海报排版）、`shapegrammar`（形状文法）
 
-材质类：`liquidglass`（液态玻璃：折射+菲涅尔边光）、`chrome`（液态金属：几何法线+环境带反射）
+材质类：`liquidglass`（液态玻璃）、`chrome`（液态金属）
+
+体积与光学类：`volumetric`（体积云，多层切片+散射）、`fluid`（curl noise 流体平流）、`caustics`（水面焦散，雅可比行列式）、`glasscaustic`（玻璃聚光焦散）
 
 **滤镜型**：`ascii` / `kuwahara` / `dither` / `glitch` / `poster` / `liquidglass` 都支持 `base` 字段套在任意生成器上，例如 `{"gen":"dither","base":"nebula"}`。
 
@@ -89,6 +91,10 @@ python3 vidtool.py v.json -o x.mp4      # 加 --preview 12 先试渲
 | poster | 2.0s | 含背景生成器 |
 | chrome | 679ms | 几何法线 |
 | liquidglass | 1.9s | 含背景 + 毛玻璃 |
+| volumetric | 2.5s | 26 层切片 |
+| fluid | 1.0s | 200² 平流 |
+| caustics | 337ms | |
+| glasscaustic | 741ms | |
 
 **视频换算**：120 帧约 25-45 秒。默认 480×480@24fps。
 

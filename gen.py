@@ -2043,6 +2043,225 @@ def g_chrome(spec, t):
     return (col * 255).astype(np.uint8)
 
 
+
+
+# ══════════════════ 第七批：体积 / 流体 / 焦散 ══════════════════
+
+def g_volumetric(spec, t):
+    """体积云：多层密度切片沿视线积分，带单次散射光照。
+
+    思路是「切片法」：不做真 3D 光线步进（480² × 64 步在手机上跑不动），
+    而是叠 N 层二维密度场，每层用不同 z 偏移采样，
+    再按远→近做 alpha 合成。视觉上和体渲染非常接近。
+    """
+    W, H = spec["w"], spec["h"]
+    n = int(spec.get("layers", 26))
+    seed = int(spec.get("seed", 7))
+    nx, ny = _grid(W, H)
+    pal = _palette(spec.get("palette", "ocean"), t)
+    density = float(spec.get("density", 1.5))
+
+    # 光源方向（左上方），用同一方向对每层做偏移采样充当自遮蔽
+    lx, ly = -0.55, -0.40
+    acc = np.zeros((H, W, 3), dtype=np.float32)
+    trans = np.ones((H, W), dtype=np.float32)
+
+    for i in range(n):
+        z = i / (n - 1)
+        # 每层一个缓慢流动的偏移
+        ox = z * 0.35 + t * 0.10
+        oy = z * 0.22 + t * 0.03
+        texA = make_fbm_tex(seed, 5, size=512)
+        d = sample_tex(texA, nx * 1.15 + ox, ny * 1.15 + oy)
+        # 第二层细节
+        d2 = sample_tex(make_fbm_tex(seed + 41, 5, size=512), nx * 2.6 - ox * 0.5, ny * 2.6)
+        d = d * 0.68 + d2 * 0.32
+
+        # 密度阈值：低层厚、高层薄，形成云底
+        thr = 0.30 + 0.22 * z
+        a = np.clip((d - thr) * density * 6.5, 0, 1)
+        a = a * (1.0 - z * 0.55)
+        if a.max() <= 0:
+            continue
+
+        # 自遮蔽：朝光源方向再采一次，差值当阴影
+        ds = sample_tex(texA, nx * 1.15 + ox + lx * 0.09, ny * 1.15 + oy + ly * 0.09)
+        shadow = np.clip(1.15 - (ds - d) * 5.5, 0.25, 1.0)
+
+        # 颜色随高度变化（云底暗、云顶亮）
+        # 云体本身要比天空亮得多，否则叠完只剩一片暗蓝（实测 mean≈21）
+        base_c = pal[1] * (0.35 + 0.45 * (1 - z)) + pal[3] * (0.55 + 0.75 * z)
+        shade = (0.55 + 0.85 * shadow) * (0.70 + 0.62 * (1 - z))
+        layer_col = base_c[None, None, :] * shade[..., None] * 1.65
+
+        aa = (a * 0.40)[..., None]
+        acc += trans[..., None] * layer_col * aa
+        trans *= (1 - aa[..., 0])
+
+    # 天空底
+    sky = pal[0] * (0.34 + 0.62 * (1 - ny))[..., None] + pal[1] * 0.22
+    out = sky * trans[..., None] + acc
+    out = 1.0 - np.exp(-np.clip(out, 0, None) * 1.55)
+    return (np.clip(out, 0, 1) * 255).astype(np.uint8)
+
+
+def g_fluid(spec, t):
+    """卷曲噪声流体：速度场由 fbm 的旋度生成，染料被平流输运。
+
+    不用真 NS 方程（压力投影要迭代 Poisson，手机上太贵），
+    用 **curl noise** ——对噪声势场取旋度得到的无散度速度场，
+    本身就是不可压的，平流出来的花纹和真流体几乎一样。
+    """
+    W, H = spec["w"], spec["h"]
+    sim = int(spec.get("sim", 200))
+    sc = min(1.0, sim / max(W, H))
+    sw, sh = max(64, int(W * sc)), max(64, int(H * sc))
+    seed = int(spec.get("seed", 5))
+    steps = int(spec.get("steps", 60))
+    pal = _palette(spec.get("palette", "aurora"), t)
+    rng = np.random.default_rng(seed)
+
+    # 势场
+    psi = make_fbm_tex(seed, 5, size=512)
+    yy, xx = np.mgrid[0:sh, 0:sw].astype(np.float32)
+    u0, v0 = xx / sw, yy / sh
+
+    # 染料：几团初始斑
+    dye = np.zeros((sh, sw), dtype=np.float32)
+    nd = int(spec.get("drops", 7))
+    for i in range(nd):
+        cx, cy = rng.uniform(0.15, 0.85), rng.uniform(0.15, 0.85)
+        r = rng.uniform(0.05, 0.13)
+        dye += np.exp(-(((u0 - cx) ** 2 + (v0 - cy) ** 2) / (2 * r * r)))
+    dye = np.clip(dye, 0, 1)
+
+    # 速度场：势场的旋度 → 无散度
+    psz = sample_tex(psi, u0 * 1.6 + t * 0.05, v0 * 1.6)
+    gy, gx = np.gradient(psz)
+    vx = -gy * 0.9
+    vy = gx * 0.9
+
+    # 半拉格朗日平流
+    # 平流必须用双线性插值。直接 astype(int32) 取最近像素会拉出一格格的
+    # 方块（实测画面像电路板而不是流体），插值后才是连续的花纹。
+    for _ in range(steps):
+        fx = np.clip((u0 - vx * 0.9) * (sw - 1), 0, sw - 1.001)
+        fy = np.clip((v0 - vy * 0.9) * (sh - 1), 0, sh - 1.001)
+        x0 = fx.astype(np.int32); y0 = fy.astype(np.int32)
+        tx = fx - x0; ty = fy - y0
+        x1 = np.minimum(x0 + 1, sw - 1); y1 = np.minimum(y0 + 1, sh - 1)
+        dye = (dye[y0, x0] * (1 - tx) * (1 - ty) + dye[y0, x1] * tx * (1 - ty)
+               + dye[y1, x0] * (1 - tx) * ty + dye[y1, x1] * tx * ty)
+        dye = dye * 0.99 + (np.roll(dye, 1, 0) + np.roll(dye, -1, 0)
+                            + np.roll(dye, 1, 1) + np.roll(dye, -1, 1)) * 0.0025
+
+    v = (dye - dye.min()) / (dye.max() - dye.min() + 1e-9)
+    img = _ramp(v, pal)
+    # 等高线感：加一点梯度描边，看起来更像流体模型
+    gy2, gx2 = np.gradient(v)
+    edge = np.clip(np.sqrt(gx2 ** 2 + gy2 ** 2) * 6.0, 0, 1)
+    img = np.clip(img * (0.80 + 0.40 * edge[..., None]), 0, 1)
+
+    out = (img * 255).astype(np.uint8)
+    if (sw, sh) != (W, H):
+        from PIL import Image as _I
+        out = np.array(_I.fromarray(out).resize((W, H), _I.BICUBIC))
+    return out
+
+
+def g_caustics(spec, t):
+    """水面焦散：折射光在水底聚焦出的亮网。
+
+    物理上焦散亮度 ≈ 1/|det(J)|，J 是折射映射的雅可比。
+    这里用噪声高度场的梯度直接构造这个映射，再取行列式——
+    比「随便叠几层亮线」真实得多，因为亮纹位置由数学决定。
+    """
+    W, H = spec["w"], spec["h"]
+    seed = int(spec.get("seed", 12))
+    nx, ny = _grid(W, H)
+    pal = _palette(spec.get("palette", "ocean"), t)
+    strength = float(spec.get("strength", 1.0))
+    scale = float(spec.get("scale", 2.4))
+
+    texA = make_fbm_tex(seed, 5, size=512)
+    texB = make_fbm_tex(seed + 55, 4, size=512)
+    h = sample_tex(texA, nx * scale + t * 0.22, ny * scale - t * 0.13)
+    h += sample_tex(texB, nx * scale * 1.9 - t * 0.15, ny * scale * 1.9 + t * 0.10) * 0.45
+    gy, gx = np.gradient(h)
+
+    # 折射映射：像素被水的法线推着走
+    mx = nx + gx * 3.2 * strength
+    my = ny + gy * 3.2 * strength
+    # 雅可比行列式（用离散差分近似）
+    jx = np.gradient(mx, axis=1)
+    jy = np.gradient(my, axis=0)
+    det = np.abs(jx * jy) + 1e-6
+
+    # det 归一化后再取倒数：不归一化时 det 只有 1e-4 量级，
+    # 1/(det*260) 恒等于十几，clip 之后整幅全亮（第一版就是一片纯蓝）。
+    dn = det / (np.median(det) + 1e-9)
+    caust = np.clip(1.0 / (dn * 0.75 + 0.35), 0, 1.6) - 0.35
+    caust = np.power(np.clip(caust, 0, 1.2), 2.0)
+
+    base = pal[0] * 0.55 + pal[1] * 0.25
+    lit = pal[2] * 0.7 + np.array([1.0, 1.0, 1.0], np.float32) * 0.45
+    img = base * (0.65 + 0.35 * caust[..., None]) + lit * np.power(caust, 1.4)[..., None] * 0.95
+    img = 1.0 - np.exp(-np.clip(img, 0, None) * 1.2)
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def g_glasscaustic(spec, t):
+    """玻璃折射焦散：球体把光聚成亮环，落在地面上。
+
+    用「距离场的折射位移」近似：球把背后的取样坐标向边缘压缩，
+    压缩比例越大的地方越亮。这比叠高光更像真实的玻璃聚光。
+    """
+    W, H = spec["w"], spec["h"]
+    n = int(spec.get("balls", 3))
+    seed = int(spec.get("seed", 4))
+    rng = np.random.default_rng(seed)
+    pal = _palette(spec.get("palette", "mono"), t)
+    nx, ny = _grid(W, H)
+    aspect = W / H
+    xs = (nx - 0.5) * aspect
+    ys = ny - 0.5
+
+    # 地面纹理
+    flo = make_fbm_tex(seed + 9, 4, size=512)
+    ground = sample_tex(flo, nx * 2.2, ny * 2.2)
+    img = np.zeros((H, W, 3), dtype=np.float32)
+    img += pal[0] * 0.75
+    img += ground[..., None] * pal[1] * 0.20
+
+    for i in range(n):
+        cx = 0.34 * math.cos(i / n * TAU + t * 0.5) * aspect * 0.6
+        cy = 0.26 * math.sin(i / n * TAU * 1.3 + t * 0.5)
+        r = float(rng.uniform(0.13, 0.22))
+        dx = xs - cx
+        dy = ys - cy
+        dist = np.sqrt(dx * dx + dy * dy) + 1e-6
+
+        # 球内：折射
+        inside = dist < r
+        u = np.clip(dx / r, -1, 1)
+        v = np.clip(dy / r, -1, 1)
+        zz = np.sqrt(np.clip(1 - u * u - v * v, 0, 1))
+        # 焦散环：光线在 zz 小的地方被压缩
+        ring = np.exp(-((1 - zz) - 0.86) ** 2 / 0.004)
+        glow = np.exp(-((1 - zz) - 0.55) ** 2 / 0.03) * 0.6
+        caust = np.clip(ring * 1.5 + glow, 0, 1.6)
+
+        glass = pal[2] * (0.30 + 0.35 * zz[..., None]) + caust[..., None] * 0.85
+        img = np.where(inside[..., None], glass, img)
+
+        # 地面上的投影焦散：球下方一圈亮斑
+        proj = np.exp(-(((dist - r * 1.55) / (r * 0.75)) ** 2)) * 0.55
+        img += proj[..., None] * pal[3] * 0.55
+
+    img = 1.0 - np.exp(-np.clip(img, 0, None) * 1.3)
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
 GENERATORS = {
     "plasma": g_plasma, "fractal": g_fractal, "meshgrad": g_meshgrad,
     "nebula": g_nebula, "flow": g_flow, "interference": g_interference,
@@ -2056,6 +2275,8 @@ GENERATORS = {
     "raytrace": g_raytrace, "city": g_city,
     "poster": g_poster, "shapegrammar": g_shapegrammar,
     "liquidglass": g_liquidglass, "chrome": g_chrome,
+    "volumetric": g_volumetric, "fluid": g_fluid,
+    "caustics": g_caustics, "glasscaustic": g_glasscaustic,
 }
 
 
