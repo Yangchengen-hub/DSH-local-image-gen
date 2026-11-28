@@ -1,101 +1,276 @@
 ---
 name: paint-illustration
-description: 插画绘画引擎：任何语言模型只需输出一份十几个字段的 JSON 意图描述，引擎负责全部专业执行（分层绘制、大气透视、体积光影、材质、胶片颗粒、色彩分级），产出可发布的风景插画。纯本地、零联网、零模型依赖。
-whenToUse: 用户要「画一张画」「来张风景」「做个壁纸」「生成背景图」时。这是真正的绘画能力——有构图、有光影、有氛围，不是程序化纹理。模型不需要会画画，只需选场景、氛围、配色、构图。
+description: 全能插画与动画引擎。任何语言模型按「四层决策」工作——先路由（听懂用户要什么）→ 选场景 → 调参数 → 出图检查，输出十几字段 JSON，引擎完成全部专业渲染，并可直接变成无缝循环视频。六场景 × 八配色 × 五档画质。纯本地、零联网、零模型依赖。
+whenToUse: 用户要「画一张画」「来张风景/海景/城市/星空/森林/沙漠」「做个壁纸」「生成背景图」「配图」，或要「动态背景」「循环视频」「让这张图动起来」时。
 role: media
 enabled: true
 ---
 
-## 为什么这东西能「让任何模型都会画画」
+# 四层决策流程
 
-语言模型手写像素必崩：比例失控、光影错误、透视变形、画三笔就画不下去。
+```
+用户一句话
+   ↓ ① 路由：听懂他要什么（情绪/用途/尺寸）
+   ↓ ② 选场景：六个里挑最贴的
+   ↓ ③ 调参数：每个参数是一个独立工具，按需取用
+   ↓ ④ 出图 → read_image 检查 → 不对就改一个参数重来
+```
 
-**这个引擎把绘画拆成两半：**
+**永远按这个顺序。** 跳过①②直接写参数，出来的图必然不对味。
 
-| 谁做 | 做什么 |
+---
+
+# ① 路由表：用户的话 → 你要做的事
+
+| 用户说 | 路由到 | 关键参数 |
+|---|---|---|
+| 「做个手机壁纸」 | landscape 或 space | `w:1080 h:1920 quality:high` |
+| 「电脑壁纸 / 横屏」 | landscape | `w:2560 h:1440` |
+| 「要暗色的 / 夜晚」 | — | `mood:night` |
+| 「温暖一点 / 有希望」 | — | `mood:dusk` + 逆光 |
+| 「冷一点 / 科技感」 | cityscape 或 space | `mood:ice` 或 `cosmos` |
+| 「安静 / 治愈 / 清新」 | forest 或 seascape | `mood:dawn` |
+| 「有故事感 / 电影感」 | seascape 或 cityscape | **逆光** `sunY:0.40` |
+| 「宏大 / 宇宙 / 星空」 | space | `mood:cosmos ring:true` |
+| 「孤独 / 守望」 | seascape | `lighthouse:true` |
+| 「繁华 / 都市 / 霓虹」 | cityscape | `mood:night windows:true` |
+| 「荒凉 / 热 / 极限」 | desert | `mood:ember` |
+| 「神秘 / 探索」 | forest | `rays:true path:true` |
+| 「简约 / 留白」 | landscape | `mountainLayers:1 trees:false` |
+| 「热闹 / 有生命」 | landscape 或 forest | `treeCount:6` |
+| 「做视频 / 动图 / 循环」 | 任意 | 用 `paintvid.py`，`loop:true` |
+| 「要印刷 / 极高画质」 | — | `quality:ultra` 或 `max` |
+| 「随便来一张」 | landscape | 全默认，换个 `seed` |
+
+**没听懂就问一句**，别瞎猜。但多数情况能从上表推出。
+
+---
+
+# ② 选场景：六个方向的决策
+
+| 场景 | 一句话 | 什么时候选 |
+|---|---|---|
+| `landscape` | 山 + 湖 + 树 | 万能默认，表达辽阔、旅程、内心 |
+| `seascape` | 海 + 礁石 + 灯塔 | 孤独、守望、远方、时间 |
+| `cityscape` | 天际线 + 窗光 | 现代、夜归、繁华背后 |
+| `desert` | 沙丘 + 仙人掌 | 荒凉、坚持、灼热 |
+| `space` | 星云 + 行星 | 宏大、科幻、渺小 |
+| `forest` | 密林 + 光柱 + 小径 | 静谧、探索、神圣 |
+
+**拿不准就选 `landscape`** —— 它最通用，七个参数能调出很大变化。
+
+---
+
+# ③ 参数即工具（每个解决一个问题）
+
+## 工具 A：`mood` —— 定整套配色（影响最大）
+
+**什么时候用**：永远都要用。这是第一个该定的参数。
+
+| 值 | 画面 | 情绪 |
+|---|---|---|
+| `dusk` | 紫→粉→橙 | 温暖、希望、最出片 |
+| `dawn` | 蓝灰→淡粉 | 清新、薄雾 |
+| `night` | 深蓝月色 | 冷、静、孤 |
+| `forest` | 湿润绿 | 自然 |
+| `ember` | 红黑强对比 | 灼热、警示 |
+| `ice` | 青白 | 干净、科技 |
+| `sakura` | 粉紫 | 柔和、浪漫 |
+| `cosmos` | 深紫+星光 | 宇宙 |
+
+## 工具 B：`sunY` / `sunX` —— 定光线角度（第二重要）
+
+**解决什么**：画面的戏剧性与立体感。
+
+| 想要 | 怎么设 |
 |---|---|
-| **模型（你）** | 只做选择：画什么场景、什么氛围、什么配色、太阳在哪、要不要水 |
-| **引擎** | 所有专业执行：天空渐变、光的散射、大气透视、山体明暗、水面反射、胶片颗粒、色彩分级 |
+| 常规、稳 | 默认 `0.66 / 0.27` |
+| **逆光、有故事** | `sunY:0.38~0.45`（太阳压在地平线附近） |
+| 侧光、对比强 | `sunX:0.18` 或 `0.82` |
+| 高光、清透 | `sunY:0.18`（太阳高挂） |
 
-你输出的字段不超过 10 个，**不可能写错**。写错某一个也不影响出图。
+**别做的**：`sunX:0.5` 正中央——构图立刻变呆。
 
-## 调用
+## 工具 C：`horizon` —— 定天地比例
 
-```sh
-cd ~/paint
-echo '{"preset":"landscape","mood":"dusk"}' | python3 paint.py - -o out.png
+**解决什么**：谁当主角。
+
+| 值 | 效果 | 用在 |
+|---|---|---|
+| 0.35–0.45 | 天空为主 | 云、星光、日落 |
+| 0.55–0.62 | 均衡 | 大多数 |
+| 0.70–0.80 | 地面为主 | 城市、沙漠、森林 |
+
+## 工具 D：`quality` —— 定画质
+
+| 值 | 超采样 | 用在 |
+|---|---|---|
+| `draft` | 1× | 试构图，秒出 |
+| `normal` | 1× | 日常 |
+| `high` | 2× | **默认，发布级** |
+| `ultra` | 3× | 印刷 |
+| `max` | 4× | 极致 |
+
+**流程建议**：先用 `draft` 试 3~5 个 `seed` 找构图，选定后再 `high` 出终图。
+
+## 工具 E：`seed` —— 换构图
+
+**解决什么**：同一套参数下换一座山、换一片云。
+
+**用法**：不满意就 `seed+1` 重试，试 5 个通常能找到好的。
+
+## 工具 F：`water` —— 加倒影
+
+**解决什么**：画面立刻深一层，有「另一个世界」。
+
+**什么时候加**：landscape / cityscape 默认开。
+**什么时候关**：想突出地面的质感（沙漠、森林）时关掉。
+
+## 工具 G：`trees` / `treeCount` —— 加生命与尺度
+
+**解决什么**：给观众一个「参照物」，山才显得高。
+
+`treeCount` 0–10，3–5 最自然。超过 8 会杂乱。
+
+## 工具 H：`lighthouse`（海景）—— 加「守望」意象
+
+一个光点就能让画面有故事。配 `lightX:0.18` 放左侧三分点。
+
+## 工具 I：`windows`（城市）—— 加「有人住着」的温度
+
+关了就是冷冰冰的建筑剪影；开着是万家灯火。
+
+## 工具 J：`rays`（森林）—— 加神圣感
+
+光柱从树冠缝隙射下。配 `mood:dawn` 或 `forest` 效果最好。
+
+## 工具 K：`ring` / `meteors`（星空）—— 科幻标志
+
+`ring:true` 带环行星；`meteors:1~4` 流星数量。
+
+## 工具 L：`plane` 系列（星空）
+
+`planetX/planetY` 定位（0.66/0.62 是三分点），`planetR` 大小（0.16 合适）。
+
+---
+
+# ④ 出图检查清单
+
+出完**必须 `read_image` 看一遍**，逐项过：
+
+- [ ] 地平线位置对不对？太高压抑、太低空
+- [ ] 太阳有没有被山挡住？（挡住了调 `sunY` 或 `horizon`）
+- [ ] 主体有没有偏出画面？
+- [ ] 有没有接缝、色块、明显的重复？
+- [ ] 整体是不是用户要的情绪？
+
+**不对就只改一个参数重来**，别一次改三个——否则不知道哪个起作用。
+
+---
+
+# 配方库（直接抄，不用想）
+
+```jsonc
+// 手机壁纸 · 黄昏山湖
+{"scene":"landscape","mood":"dusk","w":1080,"h":1920,"quality":"high","sunY":0.32}
+
+// 手机壁纸 · 星空
+{"scene":"space","mood":"cosmos","w":1080,"h":1920,"quality":"high","ring":true,"meteors":2}
+
+// 电脑壁纸 · 极简
+{"scene":"landscape","mood":"ice","w":2560,"h":1440,"mountainLayers":1,"trees":false,"quality":"high"}
+
+// 电影感 · 逆光海景
+{"scene":"seascape","mood":"dusk","sunY":0.42,"horizon":0.44,"lighthouse":true,"quality":"ultra"}
+
+// 赛博夜城
+{"scene":"cityscape","mood":"night","horizon":0.74,"windows":true,"water":true}
+
+// 荒原
+{"scene":"desert","mood":"ember","horizon":0.62,"cacti":2}
+
+// 秘境森林
+{"scene":"forest","mood":"forest","rays":true,"path":true,"trees":3}
+
+// 温柔樱色
+{"scene":"landscape","mood":"sakura","sunY":0.36,"treeCount":3}
+
+// 动态壁纸 · 云飘
+{"scene":"landscape","mood":"dawn","w":720,"h":1280,"fps":24,"duration":8,"loop":true}
+
+// 动态壁纸 · 星空闪烁
+{"scene":"space","mood":"cosmos","w":720,"h":1280,"fps":24,"duration":10,"loop":true,"meteors":2}
 ```
 
-或写 spec 文件：
+---
+
+# 调用
 
 ```sh
-python3 paint.py spec.json -o /sdcard/Download/DSH-Go/art.png
+cd ~/.dsh/skills/paint-illustration
+
+# 静态图
+echo '{"scene":"landscape","mood":"dusk"}' | python3 paint.py - -o out.png
+
+# 视频
+echo '{"scene":"seascape","mood":"dusk","fps":24,"duration":6}' > v.json
+python3 paintvid.py v.json -o out.mp4
+python3 paintvid.py v.json --preview 8      # 先渲 8 帧试
 ```
 
-## 字段（全部可选，只写想要的）
+---
 
-| 字段 | 取值 | 说明 |
+# 全参数速查
+
+| 参数 | 范围 | 默认 | 解决的问题 |
+|---|---|---|---|
+| `scene` | 六选一 | landscape | 画什么 |
+| `mood` | 八选一 | 随场景 | 什么情绪 |
+| `quality` | draft/normal/high/ultra/max | high | 多清晰 |
+| `ssaa` | 1–4 | — | 手动指定超采样 |
+| `w` `h` | 任意 | 1000×1330 | 多大 |
+| `seed` | 整数 | 7 | 换构图 |
+| `horizon` | 0.3–0.85 | 场景相关 | 天地比例 |
+| `sunX` `sunY` | 0–1 | 0.66/0.27 | 光从哪来 |
+| `sunR` | 0.01–0.08 | 0.030 | 太阳多大 |
+| `fps` `duration` `loop` `crf` | 视频 | 24/6/true/19 | 动画 |
+
+**场景专属**：
+`landscape` mountainLayers mountainHeight trees treeCount water foreground
+`seascape` rocks rockCount lighthouse lightX foreground
+`cityscape` layers windows water
+`desert` layers cacti
+`space` stars planet planetX planetY planetR ring meteors
+`forest` layers path pathX rays rayCount trees
+
+---
+
+# 与扩散模型的真实边界
+
+| | 本引擎 | 扩散模型 |
 |---|---|---|
-| `preset` | `landscape` | 场景类型，目前风景 |
-| `mood` | `dusk` `dawn` `night` `forest` `ember` `ice` `sakura` | **氛围＝整套配色**，最影响成图 |
-| `w` `h` | 整数 | 默认 1000×1330（4:5 竖幅） |
-| `seed` | 整数 | 换一个数字＝换一座山，构图全变 |
-| `horizon` | 0–1 | 地平线高度，默认 0.60 |
-| `sunX` `sunY` | 0–1 | 太阳位置，默认 0.66 / 0.27 |
-| `sunR` | 0–0.1 | 太阳大小，默认 0.030 |
-| `water` | true/false | 要不要水面倒影，默认 true |
-| `mountainLayers` | 1–4 | 山层次数，默认 3 |
-| `mountainHeight` | 0.5–1.5 | 山高，默认 1.0 |
-| `trees` | true/false | 中景树线，默认 true |
-| `treeCount` | 0–10 | 单独几棵树，默认 4 |
-| `foreground` | true/false | 前景剪影，默认 true |
+| 构图 | **可指定坐标** | 祈祷 |
+| 可复现 | **同 seed 同结果** | 每次不同 |
+| 速度 | 1–30 秒 | 数十秒起 |
+| 依赖 | **零权重** | 数 GB |
+| 动画 | **同参数直接出片** | 需额外模型 |
+| 照片级写实 | ✗ | **✓** |
+| 人物/动物 | ✗ | **✓** |
 
-## 七种氛围怎么选
+风景、场景、氛围、壁纸：这引擎又快又准。写实照片和人物：做不到，别吹。
 
-| mood | 画面感觉 | 适合 |
-|---|---|---|
-| `dusk` | 紫→粉→橙，最出片 | 壁纸、情绪图 |
-| `dawn` | 蓝灰到淡粉，雾气重 | 清新、安静 |
-| `night` | 深蓝月色，冷 | 神秘、夜 |
-| `forest` | 湿润绿调 | 自然、森系 |
-| `ember` | 红黑强对比，像火山 | 激烈、警示 |
-| `ice` | 青白干净 | 简洁、科技 |
-| `sakura` | 粉紫柔和 | 温柔、少女 |
+---
 
-## 出图前必做
+# 四个血泪坑
 
-**用 read_image 看一眼再交付。** 重点检查：地平线是否突兀、太阳是否被山挡住、水面比例是否过大。
+1. **`ImageDraw.Draw(Image.fromarray(arr))` 无效** —— 画在临时对象上。表现为「整层被贴成完全透明」。
+2. **动画不能用 `np.roll`** —— 会留竖直接缝。改成 2 倍尺寸噪声 + 滑动取样。
+3. **函数内 `t` 别复用** —— `t = yy/(H-1)` 会把时间参数覆盖成数组。
+4. **山脊必须充分平滑** —— 噪声直接当轮廓会变成一排尖刺。
 
-## 想更好看，调这四处最有效
+---
 
-1. **`mood`** —— 影响最大，先定氛围
-2. **`seed`** —— 换构图，多试几个能找到最好的那座山
-3. **`horizon`** —— 0.45 天空多、0.70 地面多
-4. **`sunX`/`sunY`** —— 太阳压在三分线上最好看（0.33 或 0.66）
+# 扩展
 
-## 它比扩散模型强在哪
-
-| | 这个引擎 | 扩散模型 |
-|---|---|---|
-| 构图控制 | **精确**（太阳坐标可指定） | 只能祈祷 |
-| 可复现 | **同 seed 同结果** | 每次都不一样 |
-| 文字/几何 | **绝对准确** | 经常写错字 |
-| 速度 | 1–3 秒 | 数十秒到数分钟 |
-| 依赖 | **零**（无模型权重） | 需数 GB 模型 |
-| 写实度 | 插画风 | **照片级**（这是它赢的地方） |
-
-**定位差异**：要照片级写实，得用扩散模型；要**精确可控、可复现、零依赖的插画**，这个引擎更快更稳。
-
-## 自己扩展场景
-
-`paint.py` 里 `SCENES` 字典按 preset 分发，每个 `scene_*(spec)` 返回 PIL Image。
-
-加新场景（比如 `cityscape`、`seascape`、`desert`）：写一个 `scene_xxx` 函数，复用现成的 `vgrad` / `ridge` / `shade_below` / `grain` / `grade`，再注册进 `SCENES`。
-
-调色板在 `PALETTES`，加一套就是加一种氛围。
-
-## 两个必知的坑
-
-1. **`ImageDraw.Draw(Image.fromarray(arr))` 是无效的** —— 画在临时对象上，原数组不会有任何变化。必须 `img = Image.new(...)` 保存引用再创建 Draw。这个 bug 表现为「整层被贴成完全透明」，极难从画面上看出来。
-
-2. **山脊必须充分平滑** —— 噪声直接当轮廓会变成一排尖刺。`ridge()` 里做了两次 `smooth1d`，窗口约为宽度的 2%。
+- **加场景**：`SCENES` 注册 `scene_xxx(spec, t)`，复用 `sky_frame`/`ridge`/`shade_below`/`tree_silhouette`/`add_water`/`finish`
+- **加配色**：`PALETTES` 加一条，键要齐：`sky_top sky_mid sky_bot sun halo far mid near water water_lit accent`
