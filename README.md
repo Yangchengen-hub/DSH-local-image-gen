@@ -1,107 +1,271 @@
-# local-image-gen
+# DSH-local-image-gen
 
-本地出图与出视频的技能包：**不联网、不调用任何模型、不产生 token 消耗**，纯靠 Pillow/数值计算把数据和数学函数画成 PNG / MP4。
+> 本地出图与出视频技能包 —— **零联网、零模型、零 token**。用 Pillow 排版结构图，用 numpy 数值函数生成抽象视觉，用 ffmpeg 逐帧编码成视频。
 
-给 [dsh-go](https://github.com/NANA7MI0/dsh-purge-go) 这类能在手机上跑 shell 的 AI 助手用，也可以当独立命令行工具。
+**极风工作室** · Jifeng Studio
 
 ---
 
-## 它是什么
+## 命名说明（别看混了）
 
-两条产线，解决两类完全不同的需求：
+这套东西在三个地方出现，名字不完全一样，指的是一回事：
 
-| 产线 | 干什么 | 适合 |
+| 场景 | 名称 | 说明 |
 |---|---|---|
-| **A · 结构图** | 按数据精确排版 | 图表、状态卡、架构图、表格、封面、徽标 |
-| **B · 抽象视觉** | 用数学函数生成画面 | 壁纸、动态背景、抽象艺术、循环视频 |
+| **GitHub 仓库** | `DSH-local-image-gen` | 因为账号下已有同名占用，加 `DSH-` 前缀区分 |
+| **技能名（宿主看到）** | `local-image-gen` | `SKILL.md` 里的 `name` 字段，也是我调用的名字 |
+| **本地目录** | `~/.dsh/skills/local-image-gen/` | 装在技能目录下的位置 |
 
-同一份 spec 既能出静态图也能出动画——所有生成器签名统一 `gen(spec, t)`，`t ∈ [0,1]` 是时间参数。
-
----
-
-## 它不是文生图
-
-**这个包不能「画一只猫」。** 没有扩散模型，没有图像生成 API。它生成的是**由数据与数学决定**的图形：
-
-- 结构图：你给数字和文字，它排版。
-- 抽象视觉：你给参数和种子，它算出一张图。
-
-需要写实画面、具体对象、动漫角色时，这个包帮不上——那类必须有扩散模型。
+代码内部没有任何 `DSH-` 前缀，仓库改名不影响运行。
 
 ---
 
-## 安装
+## 一句话说清它是什么
 
-零依赖安装，只需要 Pillow 与 numpy；出视频再加 ffmpeg。
+**它把「数据」和「数学函数」变成图片和视频，全程在你自己的机器上算完。**
+
+- 你给一组数字和一段文字 → 它排成一张专业图表或状态卡
+- 你给一个种子和一组参数 → 它算出一张极光、星云、分形、隧道
+- 你给一个时长和帧率 → 它逐帧渲染并编码成 mp4
+
+**它不联网、不下载模型、不调用任何 API、不烧一个 token。**
+
+---
+
+## 它不是什么（这条最重要）
+
+**这不是文生图。**
+
+没有扩散模型、没有图像生成 API、没有云端推理。你让它「画一只赛博朋克猫」，它做不到——这不是权限问题，是这套工具根本没有理解语义、生成写实画面的能力。
+
+它生成的是**由数据与数学决定**的图形：
+
+| 你想要的 | 能不能做 | 说明 |
+|---|---|---|
+| 柱状图/折线图/环形图 | ✅ 能 | 给数据，精确排版 |
+| 状态卡、海报、表格 | ✅ 能 | 文字准确，永不糊字 |
+| 流程/架构示意图 | ✅ 能 | 节点与连线自动布局 |
+| 抽象壁纸、动态背景 | ✅ 能 | 数学生成，无限种子 |
+| 循环视频、动画底片 | ✅ 能 | 逐帧渲染 + 编码 |
+| 写实照片、动漫角色 | ❌ 不能 | 需要扩散模型 |
+| 具体物体的插画 | ❌ 不能 | 同上 |
+
+**判断标准**：你要的是「按规格排版」还是「按想象绘画」？前者可以，后者不行。
+
+---
+
+## 特点
+
+**1. 零依赖运行**
+只需要 Pillow + numpy；出视频再加 ffmpeg。全是 BSD/GPL 开源件，无商业授权问题，无远程调用。
+
+**2. 文字永不出错**
+结构图里的每一个字都是精确绘制，不是「生成」出来的。不存在 AI 画图常见的错字、糊字、乱码——因为根本没有 AI 参与排版。
+
+**3. 同一份 spec，图与视频通用**
+所有生成器签名统一 `gen(spec, t)`，`t ∈ [0,1]` 是时间参数。静态图传 `t=0`，视频扫过 0→1。改一个字段就能把壁纸变成动态背景。
+
+**4. 中文渲染可靠**
+内置正确的中文字体选择逻辑，规避了 Android 系统字体「只有 CJK、没有拉丁与数字」这个巨坑（详见下文）。
+
+**5. 12 倍性能优化**
+视频要逐帧渲染，最初每帧现算噪声要 2 秒，视频根本跑不动。改用**预烘可平铺噪声纹理 + 双线性采样**后降到 166ms —— 这是能不能出视频的分水岭。
+
+**6. 纯 CPU，手机能跑**
+不需要 GPU、NPU、CUDA。实测在联发科 MT6769V（8 核 A55/A75）上，480×480 单帧 110–230ms，120 帧视频 25–45 秒渲完。
+
+**7. 6 套调色板 + 自定义色**
+`aurora` `ember` `ocean` `violet` `mono` `sakura`，也可以直接传 RGB 数组精确调色。
+
+**8. 不占 token**
+生成过程完全本地，不产生任何模型调用。只有把成图读回来核对时才会产生少量视觉 token。
+
+---
+
+## 亮点（技术上值得说的地方）
+
+### 亮点一：噪声纹理缓存 —— 12 倍提速
+
+逐帧渲染最大的敌人是重复计算。原始实现每帧即时计算 fbm 噪声（多层哈希插值），480×480 一帧要 **1998ms**，一段 5 秒视频（120 帧）得跑 4 分钟，体验极差。
+
+改造思路是**把噪声烘成纹理**：一次生成可平铺的 1024×1024 fbm 纹理（约 2–8 秒），之后每帧只做双线性采样，动画靠平移采样坐标实现。
+
+| 生成器 | 改造前 | 改造后 | 提升 |
+|---|---|---|---|
+| plasma | 1998 ms | 166 ms | **12×** |
+| nebula | 1276 ms | 180 ms | **7×** |
+| tunnel | 694 ms | 127 ms | **5.5×** |
+| terrain | 659 ms | 113 ms | **5.8×** |
+
+### 亮点二：可平铺纹理，动画无接缝
+
+纹理生成时对格点索引取模，保证首尾相接，采样时可以无限平移而不出现接缝。这是「循环视频」能成立的前提。
+
+### 亮点三：互质非整数倍率，消除平铺重复
+
+纹理可平铺带来一个副作用：采样范围超过一个周期时，画面会出现整齐的 3×3 重复花纹，一眼假。
+
+解决办法是各层用**互质的非整数倍率**（0.773 / 0.891 / 0.417 / 0.613 …），周期不对齐，肉眼就看不出重复。这是纯数学技巧，不需要任何后处理。
+
+### 亮点四：数据驱动的排版引擎
+
+结构图不是「画」出来的，是**算**出来的：
+
+- 文字宽度用 `textlength` 实测，超宽自动截断加省略号
+- 中文按字符折行，不依赖分词
+- 流程图按列数反算 box 宽度，保证不出画布
+- 坐标轴刻度收敛到 1/2/5×10ⁿ，不会出现 0/1/2/4/5 这种跳数
+
+---
+
+## 快速开始
 
 ```sh
+# 1. 装依赖
 pip install pillow numpy
-apt install -y ffmpeg      # 只出视频才需要
-```
+apt install -y ffmpeg        # 只出视频才需要
 
-把 `SKILL.md` 和三个 `.py` 放进宿主技能目录即可，例如：
-
-```sh
+# 2. 装进技能目录
 cp -r local-image-gen ~/.dsh/skills/
 ```
 
----
-
-## 产线 A：结构图
+### 三十秒出一个图
 
 ```sh
-echo '{"type":"chart","kind":"bar","title":"月度","categories":["1月","2月"],"series":[{"name":"销量","values":[12,19]}]}' \
-  | python3 imgtool.py - -o out.png
+cd ~/.dsh/skills/local-image-gen
+
+echo '{"type":"card","title":"今日概览",
+       "items":[{"label":"任务","value":"12 项"},
+                {"label":"完成","value":"9 项","tone":"accent"},
+                {"label":"延期","value":"3 项","tone":"warn"}]}' \
+  | python3 imgtool.py - -o /sdcard/Download/DSH-Go/card.png
 ```
 
-| type | 用途 | 关键字段 |
-|---|---|---|
-| `card` | 状态卡 / 海报 | `items:[{label,value,tone}]` |
-| `chart` | 柱 / 条 / 线 / 环 | `kind`、`categories`、`series:[{name,values}]` |
-| `flow` | 流程 / 架构图 | `nodes:[{id,label}]`、`edges:[{from,to}]`、`cols` |
-| `cover` | 渐变封面 | `seed`、`colors` |
-| `table` | 表格图 | `columns`、`rows` |
-| `badge` | 小标签 | `text` |
+### 三十秒出一个视频
 
-公共字段：`w` `h` `theme`(dark/light) `tone`(accent/accent2/warn/bad/muted)。
-`python3 imgtool.py --list` 看全部。
+```sh
+echo '{"gen":"plasma","palette":"aurora","w":480,"h":480,"fps":24,"duration":5}' > v.json
+python3 vidtool.py v.json -o /sdcard/Download/DSH-Go/bg.mp4
+```
 
 ---
 
-## 产线 B：抽象视觉
+## 使用文档
+
+### 产线 A：结构图（`imgtool.py`）
+
+适合**要求文字准确、版式规整**的场景。
 
 ```sh
-# 静态图
+python3 imgtool.py spec.json -o out.png
+echo '{...}' | python3 imgtool.py - -o out.png
+python3 imgtool.py --list                    # 查全部字段
+```
+
+#### 六种 type
+
+| type | 用途 | 必填字段 | 可选 |
+|---|---|---|---|
+| `card` | 状态卡 / 海报 / 概览 | `title`、`items:[{label,value,tone}]` | `subtitle` `footer` `rowH` `gap` |
+| `chart` | 柱 / 条 / 线 / 环 | `kind`、`categories`、`series` | `unit` `caption` `title` |
+| `flow` | 流程 / 架构图 | `nodes:[{id,label,tone}]`、`edges:[{from,to,label}]` | `cols` `boxW` `boxH` |
+| `cover` | 渐变封面 / 壁纸 | `w`、`h` | `seed` `colors` `title` `subtitle` `blur` `grain` |
+| `table` | 表格图 | `columns`、`rows` | `rowH` `title` |
+| `badge` | 小标签 | `text` | `size` `pad` `bg` `fg` |
+
+`chart` 的 `kind` 取值：`bar`（柱）、`hbar`（条）、`line`（线）、`donut`（环）。
+
+#### 公共字段
+
+| 字段 | 作用 | 默认 |
+|---|---|---|
+| `w` / `h` | 画布尺寸 | 多数类型自动计算 |
+| `theme` | `dark` / `light` | `dark` |
+| `tone` | `accent` `accent2` `warn` `bad` `muted` | `accent` |
+| `out` | 输出路径 | 命令行 `-o` 优先 |
+
+局部覆盖：命令行 `--scale 2` 出 2 倍图。
+
+#### 示例：柱状图
+
+```json
+{
+  "type": "chart", "kind": "bar",
+  "title": "月度销量", "unit": " 件", "caption": "数据来源：内部统计",
+  "categories": ["1月", "2月", "3月"],
+  "series": [
+    {"name": "线上", "values": [120, 190, 240]},
+    {"name": "线下", "values": [90, 110, 130]}
+  ]
+}
+```
+
+#### 示例：流程图
+
+```json
+{
+  "type": "flow", "title": "请求链路", "cols": 4,
+  "nodes": [
+    {"id": 1, "label": "用户请求"},
+    {"id": 2, "label": "网关校验", "tone": "accent2"},
+    {"id": 3, "label": "业务处理"},
+    {"id": 4, "label": "落库", "tone": "warn"}
+  ],
+  "edges": [{"from":1,"to":2},{"from":2,"to":3},{"from":3,"to":4,"label":"异步"}]
+}
+```
+
+---
+
+### 产线 B：抽象视觉（`gen.py` + `vidtool.py`）
+
+适合**要求好看、有氛围**的场景。产物是数学图形的美学效果，不是具象画面。
+
+#### 静态图
+
+```sh
 python3 -c "
 import gen
 from PIL import Image
 Image.fromarray(gen.render({'gen':'plasma','palette':'aurora','w':1080,'h':1920,'seed':3}, 0)).save('wall.png')"
-
-# 视频
-echo '{"gen":"plasma","palette":"aurora","w":480,"h":480,"fps":24,"duration":5}' > v.json
-python3 vidtool.py v.json -o out.mp4
-python3 vidtool.py v.json --preview 12        # 先渲 12 帧试效果
 ```
 
-### 生成器
+#### 视频
+
+```sh
+python3 vidtool.py spec.json -o out.mp4
+python3 vidtool.py spec.json --preview 12       # 只渲 12 帧试效果，很快
+python3 vidtool.py spec.json -o out.gif         # 输出 GIF
+```
+
+视频 spec 的额外字段：
+
+| 字段 | 作用 | 默认 |
+|---|---|---|
+| `fps` | 帧率 | 24 |
+| `duration` | 秒数 | 6 |
+| `loop` | 首尾相接（可无缝循环） | true |
+| `crf` | 画质（越小越好，18–28） | 20 |
+
+#### 九个生成器
 
 | 名称 | 效果 | 关键参数 |
 |---|---|---|
-| `plasma` | 域扭曲极光 / 流体 | `scale` `warp` `gamma` |
+| `plasma` | 域扭曲极光 / 流体质感 | `scale` `warp` `gamma` `speed` |
 | `nebula` | 星云 + 星点 | `stars` `scale` |
-| `fractal` | Mandelbrot / Julia | `kind` `iters` `zoom` `zoomRate` `jr` `ji` |
+| `fractal` | Mandelbrot / Julia 分形 | `kind` `iters` `zoom` `zoomRate` `jr` `ji` `cx` `cy` |
 | `voronoi` | 沃罗诺伊细胞 | `cells` |
-| `tunnel` | 极坐标隧道 | — |
-| `terrain` | 2.5D 地形 | `scale` |
-| `meshgrad` | 网格渐变 | `blobs` |
+| `tunnel` | 极坐标隧道（向前推进） | — |
+| `terrain` | 2.5D 地形 + 水面 | `scale` |
+| `meshgrad` | 网格渐变（Apple 风） | `blobs` |
 | `interference` | 波干涉 / 摩尔纹 | `sources` `freq` |
 | `flow` | 流场丝线（慢，建议静态） | `lines` `steps` |
 
-### 调色板
+#### 调色板
 
-预设：`aurora` `ember` `ocean` `violet` `mono` `sakura`
+预设：`aurora`（极光青绿）、`ember`（余烬橙红）、`ocean`（深海蓝）、`violet`（紫罗兰）、`mono`（灰阶）、`sakura`（樱粉）
 
-也可以直接传 RGB 数组（0–1 或 0–255 都认），不用新增预设：
+自定义（0–1 或 0–255 都认）：
 
 ```json
 "palette": [[0.13,0.05,0.06],[0.45,0.15,0.15],[0.80,0.42,0.38],[0.98,0.78,0.72]]
@@ -109,67 +273,151 @@ python3 vidtool.py v.json --preview 12        # 先渲 12 帧试效果
 
 ---
 
-## 性能
+## 注意事项（血泪教训，改代码前必读）
 
-实测机型：MT6769V（8 核 A55/A75），480×480：
+### 坑一：中文字体不能随便挑
 
-| 生成器 | 稳态耗时 |
-|---|---|
-| `terrain` / `tunnel` | 110–140 ms |
-| `meshgrad` / `interference` | 165 ms |
-| `plasma` / `nebula` | 200–230 ms（首帧烘纹理 2–8 s） |
-| `voronoi` | 390 ms |
-| `fractal` | 570 ms |
-| `flow` | ~30 s |
+Android 系统里很多中文字体（典型如 `DroidSansChinese.ttf`）**只包含 CJK 字形，数字和拉丁字母是空的**。
 
-120 帧视频约 25–45 秒渲完。
+后果非常隐蔽：中文显示完全正常，而「61/61」整段消失、英文变空白——因为那些字符在这个字体里根本没有字形。
 
----
+**正确做法**：用 `HONORSansVFCN.ttf`（中英数字符号全覆盖）。本包已内置这条优先链，并做了回退。
 
-## 三个实现上的坑（改代码前必读）
+### 坑二：噪声纹理必须先归一化坐标
 
-### 1. 中文字体不能随便挑
+生成可平铺 fbm 纹理时，如果拿**整数像素索引**乘频率：
 
-很多 Android 系统字体（如 `DroidSansChinese.ttf`）**只含 CJK 字形，数字和拉丁字母是空的**。用了会出现「61/61」整段消失、英文变空白，而中文看着完全正常——非常容易漏判。
+```python
+gx = xx * freq          # ❌ xx 是整数
+i0 = np.floor(gx) % freq
+```
 
-本包默认字体链第一个是 `HONORSansVFCN.ttf`（中英数字符号全覆盖），找不到才回退。
+因为 `floor(n * f) % f` 对整数 n 恒等于 0，所有格点索引会塌成同一个值，**整张纹理退化成纯色**（`std = 0`），画面上就是一片死板。
 
-### 2. 噪声纹理必须先归一化坐标
-
-生成可平铺 fbm 纹理时，如果拿**整数像素索引**乘频率，`floor(x * f) % f` 对整数恒为 0，所有格点索引会塌成同一个值——整张纹理退化成纯色（`std = 0`）。
-
-正确写法是先归一化到 `[0,1)` 再乘格点数：
+**正确写法**：先归一化到 `[0,1)` 再乘格点数。
 
 ```python
 gx = (xx / size) * grid_n
 i0 = np.floor(gx).astype(np.int64) % grid_n
 ```
 
-### 3. 采样范围决定会不会露馅
+### 坑三：采样范围决定会不会露馅
 
-`sample_tex` 的坐标跨度超过 **1 个纹理周期**，画面上就会看到整齐的平铺重复（典型的 3×3 花纹）。
+`sample_tex` 的坐标跨度一旦超过**一个纹理周期**，画面就会出现整齐的平铺重复（典型的 3×3 花纹），一眼假。
 
-解决办法是各层用**互质的非整数倍率**（如 0.773 / 0.891 / 0.417），周期不对齐，肉眼就看不出重复。
+**解决办法**：各层用互质的非整数倍率，周期不对齐。改倍率时保持非整数、别超 1.5 个周期。
 
-### 附：视频性能的关键
+### 坑四：`flow` 生成器很慢
 
-每帧现算 fbm 要几十次全图哈希，实测 480² 约 2 秒/帧，视频完全跑不动。
+它用 PIL 逐条画线，480×480 约 **30 秒**一张。**不要用它做视频**，一帧 30 秒乘 120 帧就是 1 小时。静态图可以，视频请选其他生成器。
 
-本包改成**预烘一张可平铺噪声纹理 + 双线性采样**，动画靠平移采样坐标实现——同样的画面从 1998 ms 降到 166 ms，**约 12 倍**。
+### 坑五：视频输出的硬要求
+
+- 必须装 `ffmpeg`，且要带 `libx264` 编码器
+- 输出分辨率建议偶数（H.264 的 yuv420p 要求）
+- `duration × fps` 就是渲染帧数，直接决定耗时，先跑 `--preview` 试
+
+### 坑六：出图后要核对
+
+生成完**一定用读图工具看一遍**再交付，重点检查：文字溢出、元素出界、数字缺失。这三个是最常见的问题，肉眼一眼就能看出来。
 
 ---
 
-## 目录
+## 性能数据
+
+实测机型：**联发科 MT6769V**（8 核 A55/A75），分辨率 480×480，纯 CPU：
+
+| 生成器 | 稳态耗时 | 首帧额外开销 |
+|---|---|---|
+| `terrain` | 113 ms | 0.5 s |
+| `tunnel` | 127 ms | 0.5 s |
+| `meshgrad` | 163 ms | 0.2 s |
+| `interference` | 171 ms | 0.2 s |
+| `plasma` | 166 ms | 1.7 s（烘纹理） |
+| `nebula` | 180 ms | 1.0 s（烘纹理） |
+| `voronoi` | 390 ms | 0.4 s |
+| `fractal` | 570 ms | 0.6 s |
+| `flow` | **~30000 ms** | — |
+
+**换算**：120 帧（5 秒 @24fps）视频，约 25–45 秒渲完。
+
+---
+
+## 常见问题
+
+**Q：能画一只猫吗？**
+不能。没有扩散模型，画不出具象画面。这是能力边界，不是配置问题。
+
+**Q：会消耗 API token 吗？**
+生成过程零消耗。只有把成图交给模型「看」时才会产生少量视觉 token。
+
+**Q：能在电脑上跑吗？**
+能。只依赖 Pillow/numpy/ffmpeg，任何 Python 3 环境都行。手机只是其中一个部署场景。
+
+**Q：视频能循环播放吗？**
+能。`loop: true`（默认）时最后一帧与第一帧同相，接起来无缝。
+
+**Q：怎么让画面更好看？**
+调三个东西最有效：`seed`（换一张完全不同的图）、`palette`（换色系）、`scale`/`warp`（换形态复杂度）。
+
+**Q：为什么我的图是纯色的？**
+大概率踩了「坑二」——噪声纹理坐标没归一化。检查 `make_fbm_tex` 的实现。
+
+---
+
+## 目录结构
 
 ```
 local-image-gen/
-├── SKILL.md       宿主技能描述（frontmatter + 用法 + 坑）
-├── imgtool.py     结构图：card/chart/flow/cover/table/badge
-├── gen.py         抽象视觉核心：9 个生成器 + 纹理缓存 + 调色板
-├── vidtool.py     逐帧渲染 → ffmpeg 编码 mp4/gif
-└── examples/      示例产物
+├── SKILL.md        宿主技能描述（frontmatter + 用法 + 坑位提示）
+├── imgtool.py      产线 A：card / chart / flow / cover / table / badge
+├── gen.py          产线 B 核心：9 个生成器 + 纹理缓存 + 调色板
+├── vidtool.py      逐帧渲染 → ffmpeg 编码 mp4/gif
+├── examples/       示例产物
+│   ├── plasma.png  极光生成器
+│   ├── nebula.png  星云生成器
+│   └── chart.png   柱状图
+├── README.md       本文件
+├── LICENSE         MIT
+└── .gitignore
 ```
+
+---
+
+## 环境要求
+
+| 项 | 要求 |
+|---|---|
+| Python | 3.9+ |
+| Pillow | 9.0+（实测 13.0.0） |
+| numpy | 1.20+（实测 2.5.5） |
+| ffmpeg | 仅出视频需要，需含 libx264 |
+| 内存 | 512 MB 可用即可（480×480） |
+| GPU | **不需要** |
+
+---
 
 ## 许可
 
-MIT。Pillow（MIT-CMU）、numpy（BSD）、ffmpeg（LGPL/GPL）各自遵循自己的许可。
+**MIT** —— 随便用、随便改、商用也行，保留版权声明即可。
+
+依赖许可：Pillow（MIT-CMU）、numpy（BSD）、ffmpeg（LGPL/GPL，取决于编译选项），各自遵循自己的许可条款。
+
+---
+
+## 关于
+
+**极风工作室 · Jifeng Studio**
+
+做点能真正跑起来、不依赖云、不烧 token 的本地工具。
+
+相关项目：
+- `dsh-go-native-check` —— Android 设备反作弊检测视角体检
+- `jifeng-dsh` —— DSH 环境配置
+- `jifeng-music-downloader` —— 音乐下载器
+
+问题、建议、想要新的生成器，提 issue 就行。
+
+---
+
+<sub>本项目由 **极风工作室** 开发维护 · MIT License</sub>

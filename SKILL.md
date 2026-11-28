@@ -76,3 +76,7 @@ python3 vidtool.py v.json -o x.mp4      # 加 --preview 12 先试渲
 - 生成器：`gen.py` 的 `GENERATORS` 里加 `g_xxx(spec, t)`，用 `make_fbm_tex`+`sample_tex` 保证速度。
 - 颜色一律从 `th[...]` 取，别硬编码，否则 light 主题会瞎。
 - 出图后**用 read_image 核一遍**再交付，重点看：文字溢出、元素出界、数字缺失。
+
+---
+
+<sub>**极风工作室 · Jifeng Studio** · MIT License</sub>
