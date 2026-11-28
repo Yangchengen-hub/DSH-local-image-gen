@@ -250,35 +250,49 @@ def g_fractal(spec, t):
 
 
 def g_meshgrad(spec, t):
-    """多层径向渐变叠加（mesh gradient），适合做封面。"""
+    """网格渐变：最近色斑 + softmax 混合。
+
+    前两版都是「加权平均所有光斑」，值域被平均掉，出来仍是一片纯色。
+    正确做法不是平均，而是**让每个像素归属最近的那个色斑**，
+    只在交界处做 softmax 平滑——这样才有色块与过渡，才是 mesh gradient。
+    """
     W, H = spec["w"], spec["h"]
     seed = int(spec.get("seed", 12))
-    n = int(spec.get("blobs", 26))
+    n = int(spec.get("blobs", 9))
     rng = np.random.default_rng(seed)
     pal = _palette(spec.get("palette", "violet"), t)
+    nx, ny = _grid(W, H)
 
-    cx = rng.uniform(-0.2, 1.2, n)
-    cy = rng.uniform(-0.2, 1.2, n)
-    rr = rng.uniform(0.25, 0.65, n)
+    tex = make_fbm_tex(seed + 3, 5, size=512)
+    warp = sample_tex(tex, nx * 1.3 + t * 0.04, ny * 1.3) - 0.5
+    px = nx + warp * 0.16
+    py = ny + warp * 0.16
+
+    cx = rng.uniform(-0.25, 1.25, n)
+    cy = rng.uniform(-0.25, 1.25, n)
     phase = rng.uniform(0, TAU, n)
+    soft = float(spec.get("softness", 0.10))
 
-    ny, nx = _grid(W, H)[1], _grid(W, H)[0]
-    acc = np.zeros((H, W), dtype=np.float32)
-    wsum = np.zeros((H, W), dtype=np.float32)
+    # 每个色斑给一个调色板位置
+    tone = np.linspace(0.08, 0.95, n)
+
+    dists = np.empty((n, H, W), dtype=np.float32)
     for i in range(n):
         ox = 0.12 * math.sin(t * TAU + phase[i])
         oy = 0.12 * math.cos(t * TAU + phase[i] * 1.3)
-        d2 = (nx - cx[i] - ox) ** 2 + (ny - cy[i] - oy) ** 2
-        w = np.exp(-d2 / (2 * rr[i] * rr[i]))
-        acc += w * (0.2 + 0.8 * (i / max(1, n - 1)))
-        wsum += w
-    v = acc / (wsum + 1e-6)
+        dists[i] = (px - cx[i] - ox) ** 2 + (py - cy[i] - oy) ** 2
+
+    dmin = dists.min(axis=0)
+    w = np.exp(-(dists - dmin[None]) / soft)
+    wsum = w.sum(axis=0) + 1e-9
+    v = (w * tone[:, None, None]).sum(axis=0) / wsum
     v = (v - v.min()) / (v.max() - v.min() + 1e-9)
-    img = _ramp(v, pal)
-    # 顶部压暗一点，留出放标题的位置
-    grad = np.linspace(1.0, 0.55, H, dtype=np.float32)[:, None]
-    img = img * grad[..., None]
-    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+    img = _ramp(0.10 + v * 0.85, pal)
+    det = sample_tex(make_fbm_tex(seed + 61, 5, size=512), nx * 4.0, ny * 4.0)
+    img = np.clip(img * (0.94 + 0.12 * det[..., None]), 0, 1)
+    grad = np.linspace(1.0, 0.72, H, dtype=np.float32)[:, None]
+    return (np.clip(img * grad[..., None], 0, 1) * 255).astype(np.uint8)
 
 
 def g_nebula(spec, t):
@@ -376,23 +390,41 @@ def g_flow(spec, t):
 
 
 def g_interference(spec, t):
-    """波干涉 + 摩尔纹。"""
+    """波干涉：多波源相乘 + 锐化 + 色相分离。
+
+    旧版把各波源相加再平均，结果是一片灰白雾（对比度被平均掉了）。
+    改成**相乘**——波峰相遇才亮、相消处全黑，条纹立刻锐利。
+    再把三个不同频率的干涉图分别送进 RGB，得到色散边缘。
+    """
     W, H = spec["w"], spec["h"]
     nx, ny = _grid(W, H)
     n = int(spec.get("sources", 6))
     seed = int(spec.get("seed", 2))
     rng = np.random.default_rng(seed)
-    sx = rng.uniform(0, 1, n)
-    sy = rng.uniform(0, 1, n)
-    freq = float(spec.get("freq", 28))
-    keep = 0.0
-    for i in range(n):
-        d = np.sqrt((nx - sx[i]) ** 2 + (ny - sy[i]) ** 2)
-        keep += np.sin(d * freq - t * TAU * 2 + i)
-    keep = keep / n
-    v = (keep + 1) / 2
-    img = _ramp(v, _palette(spec.get("palette", "mono"), t))
-    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+    sx = rng.uniform(0.1, 0.9, n)
+    sy = rng.uniform(0.1, 0.9, n)
+    freq = float(spec.get("freq", 30))
+    sharp = float(spec.get("sharp", 2.2))
+
+    chans = []
+    for c in range(3):
+        acc = np.ones((H, W), dtype=np.float32)
+        for i in range(n):
+            d = np.sqrt((nx - sx[i]) ** 2 + (ny - sy[i]) ** 2)
+            acc *= np.cos(d * freq * (1.0 + c * 0.06) - t * TAU * 2 + i)
+        chans.append(acc)
+
+    out = np.stack(chans, axis=-1)
+    out = (out + 1) * 0.5
+    out = np.power(np.clip(out, 0, 1), sharp)
+    out = (out - out.min()) / (out.max() - out.min() + 1e-9)
+
+    pal = _palette(spec.get("palette", "mono"), t)
+    lum = out.mean(axis=2, keepdims=True)
+    tint = (out - lum) * 1.4
+    base = _ramp(lum[..., 0], pal)
+    img = np.clip(base * (0.72 + 1.05 * lum) + tint * 0.45, 0, 1)
+    return (img * 255).astype(np.uint8)
 
 
 def g_voronoi(spec, t):
@@ -443,27 +475,63 @@ def g_tunnel(spec, t):
 
 
 def g_terrain(spec, t):
-    """2.5D 地形：fbm 高度场 + 高度着色。"""
+    """2.5D 地形：高度场分层着色（水/滩/草/岩/雪）+ 法线光照。
+
+    旧版把 fbm 映射到一条橙色渐变，看起来像「流光的布」而不是地貌。
+    真正像地形靠**按高度分层**：水、沙滩、草地、岩石、雪各自不同色，
+    再叠加高度法线的明暗与远处雾。
+    """
     W, H = spec["w"], spec["h"]
-    nx, ny = _grid(W, H)
     seed = int(spec.get("seed", 9))
+    nx, ny = _grid(W, H)
     sc = float(spec.get("scale", 4.0))
-    persp = np.clip(1.0 / (0.25 + ny), 0, 4)
-    x = nx * sc * persp
-    y = (ny * 2.2 + t * 0.4) * persp * 0.6
-    hgt = sample_tex(make_fbm_tex(seed, 6), x / max(1e-6, sc) * 0.22, y / max(1e-6, sc) * 0.11)
-    ridge = 1 - np.abs(hgt * 2 - 1)
-    v = 0.45 * hgt + 0.55 * ridge
+
+    # 透视不能用 1/(a+ny)：靠近画面底部时它趋于无穷，
+    # 纹理被拉成一条条纵向丝带（实测就是这样）。改成温和的线性压缩。
+    # 采样跨度必须 <1 个纹理周期，否则画面上会看到整齐的横向重复。
+    # 同时保留轻微透视：远处压缩、近处展开。
+    persp = 0.55 + ny * 0.65
+    x = nx * 0.26 * sc * persp
+    y = (ny * 0.62 + t * 0.04) * 0.30
+    # 单层 fbm 只有低频起伏，看起来像色斑不像山。
+    # 叠一层高频细节（约 3 倍频）才有沟壑与碎石感。
+    hgt = sample_tex(make_fbm_tex(seed, 6, size=1024), x, y)
+    hgt = hgt * 0.72 + sample_tex(make_fbm_tex(seed + 19, 5, size=1024),
+                                  x * 3.1 + 0.4, y * 3.1 + 0.2) * 0.28
+
+    ridge = 1.0 - np.abs(hgt * 2 - 1)
+    v = 0.40 * hgt + 0.60 * ridge
     v = (v - v.min()) / (v.max() - v.min() + 1e-9)
-    img = _ramp(v, _palette(spec.get("palette", "ember"), t))
-    water = v < 0.28
-    img[water] = img[water] * 0.25 + np.array([0.02, 0.06, 0.14], dtype=np.float32)
+    v = np.power(v, float(spec.get("gamma", 1.25)))
+
+    gy, gx = np.gradient(v)
+    light = np.clip(0.55 - (gx * 26.0 + gy * 18.0), 0.12, 1.35)
+
+    WATER = np.array([0.03, 0.12, 0.26], np.float32)
+    SAND  = np.array([0.72, 0.66, 0.45], np.float32)
+    GRASS = np.array([0.24, 0.46, 0.22], np.float32)
+    ROCK  = np.array([0.40, 0.38, 0.36], np.float32)
+    SNOW  = np.array([0.95, 0.96, 0.99], np.float32)
+
+    hw = float(spec.get("water", 0.30))
+    img = np.broadcast_to(GRASS, (H, W, 3)).copy()
+    img = np.where((v < hw)[..., None], WATER, img)
+    img = np.where(((v >= hw) & (v < hw + 0.045))[..., None], SAND, img)
+    img = np.where(((v >= 0.60) & (v < 0.80))[..., None], ROCK, img)
+    img = np.where((v >= 0.80)[..., None], SNOW, img)
+
+    depth = (0.45 + 0.65 * v)[..., None]
+    img = img * depth * light[..., None]
+
+    wet = np.clip(1.0 - v / max(1e-6, hw), 0, 1) ** 2
+    img = img + wet[..., None] * np.array([0.20, 0.42, 0.62], np.float32) * 0.55
+
+    fog = (ny ** 1.6)[..., None] * 0.42
+    img = img * (1 - fog) + np.array([0.62, 0.72, 0.82], np.float32) * fog
+
+    img = 1.0 - np.exp(-np.clip(img, 0, None) * 1.18)
     return (np.clip(img, 0, 1) * 255).astype(np.uint8)
 
-
-
-
-# ══════════════════ 第二批生成器 ══════════════════
 
 def g_bokeh(spec, t):
     """散景光斑：多个软圆叠在暗底上，壁纸/背景常用。
