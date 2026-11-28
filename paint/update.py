@@ -31,7 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 VER_FILE = os.path.join(HERE, ".version")
 
 # 只同步这些文件。samples/ 是 3 MB 图片，每次重下没有意义。
-FILES = ["paint.py", "paintvid.py", "SKILL.md", "README.md"]
+FILES = ["paint.py", "paintvid.py", "SKILL.md", "README.md", "TUTORIAL.md", "update.py"]
 
 
 def _token():
@@ -69,7 +69,7 @@ def api(path, timeout=12):
 
 def remote_head():
     """远端 paint 目录最新一次提交的 sha。"""
-    data = api(f"commits?path={SUBDIR}/paint.py&per_page=1&sha={BRANCH}")
+    data = api(f"commits?path={SUBDIR}&per_page=1&sha={BRANCH}")
     if not isinstance(data, list) or not data:
         return None, ""
     return data[0]["sha"], data[0]["commit"]["message"].split("\n")[0]
