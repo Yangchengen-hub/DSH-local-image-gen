@@ -156,6 +156,21 @@ python3 paintvid.py v.json -o my-video.mp4
 python3 paint.py --list
 ```
 
+### 保持最新
+
+```sh
+python3 update.py --check    # 看有没有新版（约 1 秒）
+python3 update.py --apply    # 拉取更新
+```
+
+只同步 4 个代码/文档文件（约 40 KB），不动 `samples/` 示例图。
+
+> 仓库是私有的，需要 token：放 `~/.gh_token` 或设 `GITHUB_TOKEN`。
+
+### 完整教程
+
+从零开始的分步教程见 **[TUTORIAL.md](TUTORIAL.md)** —— 十步从出第一张图到出视频、GIF、调光、调画质。
+
 ---
 
 ## 十二个现成配方（直接抄）

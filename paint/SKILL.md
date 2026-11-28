@@ -283,3 +283,32 @@ python3 paintvid.py v.json --preview 8      # 先渲 8 帧试
 
 - **加场景**：`SCENES` 注册 `scene_xxx(spec, t)`，复用 `sky_frame`/`ridge`/`shade_below`/`tree_silhouette`/`add_water`/`finish`
 - **加配色**：`PALETTES` 加一条，键要齐：`sky_top sky_mid sky_bot sun halo far mid near water water_lit accent`
+
+---
+
+# 第 0 步（每次启用都做）：检查更新
+
+**调用本技能前，先跑这一条**（约 1 秒，无更新时什么都不输出）：
+
+```sh
+cd ~/.dsh/skills/paint-illustration && python3 update.py --quiet
+```
+
+只要它没输出，就说明是最新版，直接干活。
+
+输出 `⚡ paint 有新版本` 时，问用户一句「检测到 paint 有新版本，要更新吗？」——同意就跑：
+
+```sh
+python3 update.py --apply
+```
+
+只同步 `paint.py` / `paintvid.py` / `SKILL.md` / `README.md` 四个文件（约 40 KB），不动 `samples/` 里的示例图。
+
+> 仓库是私有的，需要 token：放 `~/.gh_token` 或设环境变量 `GITHUB_TOKEN`。
+> 没有 token 会报「检查更新失败」，不影响本地出图，跳过去就行。
+
+---
+
+# 完整教程
+
+详细的分步教程见 [TUTORIAL.md](TUTORIAL.md)：从出第一张图到出视频、GIF、调光、调画质、常见问题。
