@@ -35,8 +35,8 @@ FILES = ["paint.py", "paintvid.py", "SKILL.md", "README.md", "TUTORIAL.md", "upd
 
 
 def _token():
-    """仓库是私有的，匿名访问只会 404。凭据来源按优先级：
-    环境变量 GITHUB_TOKEN → ~/.gh_token → ght 命令。都没有就返回空串。"""
+    """仓库已公开，匿名即可访问；token 只是为了避免 GitHub 的匿名限流
+    （60 次/小时）。凭据来源：环境变量 GITHUB_TOKEN → ~/.gh_token。"""
     t = os.environ.get("GITHUB_TOKEN", "").strip()
     if t:
         return t
@@ -100,7 +100,15 @@ def main():
 
     try:
         rsha, msg = remote_head()
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as e:
+    except urllib.error.HTTPError as e:
+        if e.code == 403:
+            msg = "（GitHub 匿名限流，稍后再试；或把 token 放到 ~/.gh_token）"
+        else:
+            msg = f"（检查更新失败：HTTP {e.code}，不影响本地使用）"
+        if not a.quiet:
+            print(msg)
+        return 0
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
         if not a.quiet:
             print(f"（检查更新失败：{type(e).__name__}，不影响本地使用）")
         return 0
