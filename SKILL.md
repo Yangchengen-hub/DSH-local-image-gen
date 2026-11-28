@@ -43,7 +43,7 @@ echo '{"gen":"plasma","palette":"aurora","w":480,"h":480,"fps":24,"duration":5}'
 python3 vidtool.py v.json -o x.mp4      # 加 --preview 12 先试渲
 ```
 
-**33 个生成器**
+**35 个生成器**
 
 自然类：`plasma`（域扭曲极光）、`nebula`（星云）、`bokeh`（散景光斑）、`liquid`（流体+高光）、`marble`（大理石）、`ink`（水墨+飞白）、`terrain`（2.5D 地形）、`topo`（等高线）
 
@@ -55,9 +55,11 @@ python3 vidtool.py v.json -o x.mp4      # 加 --preview 12 先试渲
 
 风格化类：`isovoxel`（等距体素）、`kuwahara`（油画笔触）、`dither`（抖动）、`glitch`（故障）、`nbody`（粒子）、`blueprint`（蓝图）
 
-3D / 版式类：`raytrace`（真光线追踪，镜面+半透明+多反弹）、`city`（程序化城市，等距街区+窗格）、`poster`（海报排版，字号按版心自适应）、`shapegrammar`（矩形递归分裂）
+3D / 版式类：`raytrace`（真光线追踪）、`city`（程序化城市）、`poster`（海报排版）、`shapegrammar`（形状文法）
 
-**滤镜型**：`ascii` / `kuwahara` / `dither` / `glitch` / `poster` 都支持 `base` 字段套在任意生成器上，例如 `{"gen":"dither","base":"nebula"}`。
+材质类：`liquidglass`（液态玻璃：折射+菲涅尔边光）、`chrome`（液态金属：几何法线+环境带反射）
+
+**滤镜型**：`ascii` / `kuwahara` / `dither` / `glitch` / `poster` / `liquidglass` 都支持 `base` 字段套在任意生成器上，例如 `{"gen":"dither","base":"nebula"}`。
 
 **调色板** `palette`：`aurora` `ember` `ocean` `violet` `mono` `sakura`。
 
@@ -85,6 +87,8 @@ python3 vidtool.py v.json -o x.mp4      # 加 --preview 12 先试渲
 | city | 117ms | 等距街区 |
 | raytrace | 565ms | 内部 300² 再放大 |
 | poster | 2.0s | 含背景生成器 |
+| chrome | 679ms | 几何法线 |
+| liquidglass | 1.9s | 含背景 + 毛玻璃 |
 
 **视频换算**：120 帧约 25-45 秒。默认 480×480@24fps。
 

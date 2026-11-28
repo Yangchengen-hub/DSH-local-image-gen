@@ -253,7 +253,7 @@ def g_meshgrad(spec, t):
     """多层径向渐变叠加（mesh gradient），适合做封面。"""
     W, H = spec["w"], spec["h"]
     seed = int(spec.get("seed", 12))
-    n = int(spec.get("blobs", 7))
+    n = int(spec.get("blobs", 26))
     rng = np.random.default_rng(seed)
     pal = _palette(spec.get("palette", "violet"), t)
 
@@ -1894,6 +1894,155 @@ def g_shapegrammar(spec, t):
     return np.array(img, dtype=np.uint8)
 
 
+
+
+# ══════════════════ 第六批：材质与体积 ══════════════════
+
+def g_liquidglass(spec, t):
+    """液态玻璃（Liquid Glass）：透明玻璃体折射背景 + 边缘菲涅尔高光。
+
+    这是当前设计语言里最热的一种材质。要点有三：
+    ① **内部必须折射**——把背景按法线方向偏移采样，才有「厚玻璃」的错觉；
+    ② **边缘必须亮**——菲涅尔项 (1-|N·V|)³ 在轮廓处拉出高光边；
+    ③ 玻璃内部背景适度柔化（毛玻璃），但**外轮廓保持锐利**，
+       所以只对玻璃内的采样做模糊，不碰整张图。
+    """
+    from PIL import Image, ImageFilter
+    W, H = spec["w"], spec["h"]
+    n = int(spec.get("blobs", 4))
+    seed = int(spec.get("seed", 6))
+    rng = np.random.default_rng(seed)
+    pal = _palette(spec.get("palette", "ocean"), t)
+
+    bg = _base_image(spec, t)
+    bg_img = Image.fromarray(bg)
+    blur = bg_img.filter(ImageFilter.GaussianBlur(float(spec.get("frost", 6.0))))
+    bgb = np.array(blur, dtype=np.float32) / 255.0
+    bgo = bg.astype(np.float32) / 255.0
+
+    nx, ny = _grid(W, H)
+    aspect = W / H
+    xs = (nx - 0.5) * aspect
+    ys = ny - 0.5
+
+    out = bgo.copy()
+    for i in range(n):
+        ang = i / n * TAU + t * TAU * 0.18
+        cx = xs * 0 + 0.30 * math.cos(ang) * aspect * 0.55
+        cy = 0.26 * math.sin(ang * 1.25)
+        r = float(spec.get("radius", 0.155)) * (0.75 + 0.35 * rng.random())
+        dx = xs - cx
+        dy = ys - cy
+        dist = np.sqrt(dx * dx + dy * dy) + 1e-6
+        inside = dist < r
+        if not inside.any():
+            continue
+
+        # 归一化位置 → 球面法线
+        u = np.clip(dx / r, -1, 1)
+        v = np.clip(dy / r, -1, 1)
+        zz = np.sqrt(np.clip(1 - u * u - v * v, 0, 1))
+        nxv, nyv, nzv = u, v, zz
+
+        # 折射：背景采样坐标沿法线偏移，越靠边偏移越大
+        strength = float(spec.get("refract", 0.11))
+        sx = np.clip(nx + nxv * strength * (1 - zz) * 2.2, 0, 0.9999)
+        sy = np.clip(ny + nyv * strength * (1 - zz) * 2.2, 0, 0.9999)
+        ix = (sx * (W - 1)).astype(np.int32)
+        iy = (sy * (H - 1)).astype(np.int32)
+        refr = bgb[iy, ix]
+
+        # 菲涅尔：轮廓亮、中心透
+        fres = np.power(np.clip(1 - zz, 0, 1), 2.6)
+        tint = pal[2] * 0.35 + np.array([1.0, 1.0, 1.0], np.float32) * 0.65
+        # 内部要透：以折射后的背景为主，只在中部略提亮
+        glass = refr * (0.78 + 0.32 * zz[..., None]) + tint * fres[..., None] * 0.65
+        glass = glass * 1.12
+
+        # 顶部镜面高光
+        hi = np.exp(-(((u + 0.35) ** 2 + (v + 0.42) ** 2) / 0.035))
+        glass += hi[..., None] * 0.85
+
+        # 边缘描边，保证外轮廓锐利
+        # 描边要细要淡：太粗会变成肥皂泡的塑料圈
+        edge = np.clip(1.0 - np.abs(dist - r) / (r * 0.022), 0, 1)
+        glass = glass * (1 - edge[..., None] * 0.30) + edge[..., None] * 0.72
+
+        out = np.where(inside[..., None], glass, out)
+
+    out = 1.0 - np.exp(-np.clip(out, 0, None) * 1.25)
+    return (np.clip(out, 0, 1) * 255).astype(np.uint8)
+
+
+def g_chrome(spec, t):
+    """液态金属（Chrome）：球体高度场 → 法线 → 环境反射。
+
+    试过用噪声梯度做法线，两头都不对：梯度小的时候整片是渐变色糊，
+    梯度大的时候又碎成融化的塑料。真正让金属像金属的，是
+    **明确的几何法线**（球体/波浪）配合**有条纹的环境贴图**——
+    球体边缘法线急剧转向，反射到环境里就成了一圈亮脊。
+    """
+    W, H = spec["w"], spec["h"]
+    seed = int(spec.get("seed", 3))
+    n = int(spec.get("blobs", 26))
+    rng = np.random.default_rng(seed)
+    pal = _palette(spec.get("palette", "mono"), t)
+    nx, ny = _grid(W, H)
+
+    aspect = W / H
+    xs = (nx - 0.5) * aspect
+    ys = ny - 0.5
+
+    # 高度场：若干软球叠加，形成连续的金属起伏
+    h = np.zeros((H, W), dtype=np.float32)
+    for i in range(n):
+        cx = float(rng.uniform(-0.95, 0.95)) * aspect * 0.55
+        cy = float(rng.uniform(-0.75, 0.75))
+        r = float(rng.uniform(0.09, 0.20))
+        h += np.exp(-(((xs - cx) ** 2 + (ys - cy) ** 2) / (2 * r * r))) * r
+        if i % 3 == 2:
+            h *= 1.0
+    # 缓慢流动
+    h = np.roll(h, int(t * 12), axis=0)
+    h = np.roll(h, int(t * 7), axis=1)
+
+    gy, gx = np.gradient(h)
+    amp = float(spec.get("amp", 1.0))
+    # 高度场是软球叠加，跨几十像素才变化一次，逐像素梯度只有 0.01 量级；
+    # 不放大 20 倍以上，法线几乎不动，画面就是一片灰（std≈6）。
+    nxs = np.clip(-gx * amp * 26.0, -0.95, 0.95)
+    nys = np.clip(-gy * amp * 26.0, -0.95, 0.95)
+    Rz = np.sqrt(np.clip(1.0 - nxs ** 2 - nys ** 2, 0.04, 1.0))
+
+    # 环境贴图：竖直方向的影棚灯带（暗-亮-暗-亮），金属反射后成为条状高光
+    def env_at(u):
+        # 环境带要「硬」：正弦的柔边反射出来是雾，
+        # 用高次幂把波峰压成窄亮带，才有金属那种一条条高光。
+        v = np.sin(u * math.pi * 2.0) * 0.5 + 0.5
+        return np.power(v, 6.0)
+
+    tint = pal[2] * 0.25 + np.array([0.90, 0.92, 0.96], np.float32) * 0.75
+    envv = env_at(nxs * 1.10 + nys * 0.30 + 0.10)
+
+    # 天顶反射：法线朝上反天空、朝下落到暗部
+    sky = np.clip(nys * 1.5 + 0.5, 0, 1)
+
+    # 注意：这里不能再用 pow(Rz, k) 当高光。
+    # 球心处 Rz≡1，那一项会把整个画面钉在 1.0，结果 std=0（实测四组参数全白）。
+    # 金属的亮部必须由「法线转向环境亮带」产生，也就是 envv 与 sky 两项。
+    col = tint * (0.08 + 0.86 * envv)[..., None]
+    col = col * (0.30 + 0.85 * sky[..., None])
+
+    # 菲涅尔：轮廓处补亮，给球体明确边沿
+    fres = np.power(np.clip(1.0 - Rz, 0, 1), 2.4) * 0.42
+    col = col + fres[..., None] * tint * 0.85
+
+    col = np.clip(col, 0, 1)
+    # 锐化交界：金属的明暗过渡很短
+    col = np.clip((col - 0.30) * 1.9 + 0.12, 0, 1)
+    return (col * 255).astype(np.uint8)
+
+
 GENERATORS = {
     "plasma": g_plasma, "fractal": g_fractal, "meshgrad": g_meshgrad,
     "nebula": g_nebula, "flow": g_flow, "interference": g_interference,
@@ -1906,6 +2055,7 @@ GENERATORS = {
     "kuwahara": g_kuwahara, "nbody": g_nbody, "blueprint": g_blueprint,
     "raytrace": g_raytrace, "city": g_city,
     "poster": g_poster, "shapegrammar": g_shapegrammar,
+    "liquidglass": g_liquidglass, "chrome": g_chrome,
 }
 
 
