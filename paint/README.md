@@ -2,7 +2,15 @@
 
 > **让任何语言模型都会画画。包括不会画画的那些。**
 
-极风工作室 · Jifeng Studio · MIT License
+![效果](samples/hero.png)
+
+<p align="center">
+  <b>零模型权重 · 零联网 · 1.5 秒出图 · 构图可精确指定 · 同一份描述直接出视频</b>
+</p>
+
+<p align="center">
+  <code>MIT License</code> · <code>Python 3.9+</code> · <code>仅需 Pillow + numpy</code> · <code>极风工作室</code>
+</p>
 
 ---
 
@@ -12,9 +20,7 @@
 {"scene":"space","mood":"cosmos"}
 ```
 
-把这一行交给引擎，得到：
-
-![星空](samples/wall-space.png)
+把这一行交给引擎，得到上面左侧那张星空。
 
 你不需要会画画，不需要懂渲染，不需要装模型。**只要会说清「想要什么」。**
 
@@ -127,6 +133,8 @@ python3 paintvid.py spec.json -o out.mp4
 ---
 
 ## 三分钟上手
+
+> 第一次用的话，先看 [TUTORIAL.md](TUTORIAL.md) —— 那里有十步保姆级教程。
 
 ### 装
 

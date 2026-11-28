@@ -1,8 +1,27 @@
 # DSH-local-image-gen
 
-> 本地出图与出视频技能包 —— **零联网、零模型、零 token**。用 Pillow 排版结构图，用 numpy 数值函数生成抽象视觉，用 ffmpeg 逐帧编码成视频。
+> **本地出图 / 出视频 / 画插画 —— 零联网、零模型、零 token 消耗。**
 
-**极风工作室** · Jifeng Studio
+<img src="paint/samples/hero.png" width="900" alt="paint 引擎效果">
+
+<p align="center">
+  <b>两套能力 · 29 个数值生成器 + 6 种结构图 + 独立插画引擎</b>
+</p>
+
+<p align="center">
+  <code>MIT License</code> · <code>Python 3.9+</code> · <code>纯本地</code> · <code>极风工作室</code>
+</p>
+
+---
+
+## 这个仓库有什么
+
+| 模块 | 能力 | 适合 |
+|---|---|---|
+| **[paint](paint/)** | **插画引擎**：六场景 × 八配色 × 五档画质，可出视频 | 「画个黄昏山湖」「做个壁纸」 |
+| **imgtool** | 结构图：图表、状态卡、流程、表格、封面 | 「画个柱状图」「做张概览卡」 |
+| **gen** | 29 个数值生成器：极光、星云、分形、体素、流体… | 「来张抽象壁纸」 |
+| **vidtool** | 生成器转视频 | 「做个循环背景」 |
 
 ---
 
