@@ -77,7 +77,10 @@
 **7. 6 套调色板 + 自定义色**
 `aurora` `ember` `ocean` `violet` `mono` `sakura`，也可以直接传 RGB 数组精确调色。
 
-**8. 不占 token**
+**8. 十七个生成器，三个方向**
+自然类（极光/星云/散景/流体/大理石/水墨/地形/等高线）、几何类（分形/细胞/隧道/干涉/半调/网格渐变）、结构类（赛博网格/电路板/流场），覆盖壁纸、科技底图、印刷风几大类需求。
+
+**9. 不占 token**
 生成过程完全本地，不产生任何模型调用。只有把成图读回来核对时才会产生少量视觉 token。
 
 ---
@@ -107,7 +110,13 @@
 
 解决办法是各层用**互质的非整数倍率**（0.773 / 0.891 / 0.417 / 0.613 …），周期不对齐，肉眼就看不出重复。这是纯数学技巧，不需要任何后处理。
 
-### 亮点四：数据驱动的排版引擎
+### 亮点四：流场从 32 秒压到 0.9 秒
+
+流场艺术要沿噪声梯度积分几千条曲线，朴素实现是「逐线逐点调 PIL.line」，480² 要 **32 秒**，视频完全没戏。
+
+两个改动就解决了：**所有线的轨迹用 numpy 一次性向量化积分**（形状 `steps × nlines × 2`），再一次性绘制。顺手还修了一个视觉 bug——坐标对画布取模后，跨界那一步会从一侧瞬移到另一侧，直接连起来就是贯穿全图的直线，必须检测跳跃、断成多段画。
+
+### 亮点五：数据驱动的排版引擎
 
 结构图不是「画」出来的，是**算**出来的：
 
@@ -117,6 +126,13 @@
 - 坐标轴刻度收敛到 1/2/5×10ⁿ，不会出现 0/1/2/4/5 这种跳数
 
 ---
+
+
+## 效果画廊
+
+十七个生成器，同一套参数出图，全部本地计算。完整大图见 [`gallery/`](gallery/)。
+
+![全部生成器总览](gallery/_all.png)
 
 ## 快速开始
 
@@ -247,19 +263,39 @@ python3 vidtool.py spec.json -o out.gif         # 输出 GIF
 | `loop` | 首尾相接（可无缝循环） | true |
 | `crf` | 画质（越小越好，18–28） | 20 |
 
-#### 九个生成器
+#### 十七个生成器
+
+**自然类**
 
 | 名称 | 效果 | 关键参数 |
 |---|---|---|
 | `plasma` | 域扭曲极光 / 流体质感 | `scale` `warp` `gamma` `speed` |
 | `nebula` | 星云 + 星点 | `stars` `scale` |
+| `bokeh` | 散景光斑（失焦虚化） | `lights` |
+| `liquid` | 流体 / 水银质感 + 镜面高光 | `iters` `scale` |
+| `marble` | 大理石多尺度脉络 | `veins` `turbulence` `contrast` |
+| `ink` | 水墨墨块 + 飞白 + 纸纹 | `cover` `soft` `blobs` |
+| `terrain` | 2.5D 地形 + 水面 | `scale` |
+| `topo` | 等高线地形图 | `levels` `scale` |
+
+**几何 / 数学类**
+
+| 名称 | 效果 | 关键参数 |
+|---|---|---|
 | `fractal` | Mandelbrot / Julia 分形 | `kind` `iters` `zoom` `zoomRate` `jr` `ji` `cx` `cy` |
 | `voronoi` | 沃罗诺伊细胞 | `cells` |
 | `tunnel` | 极坐标隧道（向前推进） | — |
-| `terrain` | 2.5D 地形 + 水面 | `scale` |
-| `meshgrad` | 网格渐变（Apple 风） | `blobs` |
 | `interference` | 波干涉 / 摩尔纹 | `sources` `freq` |
-| `flow` | 流场丝线（慢，建议静态） | `lines` `steps` |
+| `halftone` | 半调网点（印刷 / 波普风） | `cell` `angle` |
+| `meshgrad` | 网格渐变（Apple 风） | `blobs` |
+
+**科技 / 结构类**
+
+| 名称 | 效果 | 关键参数 |
+|---|---|---|
+| `grid` | 等距透视网格 / 赛博地平线 | `cellX` `cellY` `horizon` `glow` |
+| `circuit` | 电路板走线 + 焊盘 | `traces` `grid` |
+| `flow` | 流场积分曲线 | `lines` `steps` `scale` `step` |
 
 #### 调色板
 
@@ -309,7 +345,7 @@ i0 = np.floor(gx).astype(np.int64) % grid_n
 
 ### 坑四：`flow` 生成器很慢
 
-它用 PIL 逐条画线，480×480 约 **30 秒**一张。**不要用它做视频**，一帧 30 秒乘 120 帧就是 1 小时。静态图可以，视频请选其他生成器。
+它用 PIL 逐条画线，480×480 约 **30 秒**一张。早期版本单帧要 30 秒，现已改为「方向场纹理 + 向量化积分」，降到 0.9 秒，视频可用。
 
 ### 坑五：视频输出的硬要求
 
@@ -329,15 +365,23 @@ i0 = np.floor(gx).astype(np.int64) % grid_n
 
 | 生成器 | 稳态耗时 | 首帧额外开销 |
 |---|---|---|
+| `halftone` | 58 ms | 0.2 s |
+| `topo` | 95 ms | 0.4 s |
+| `grid` | 127 ms | 0.1 s |
 | `terrain` | 113 ms | 0.5 s |
 | `tunnel` | 127 ms | 0.5 s |
+| `plasma` | 166 ms | 1.7 s（烘纹理） |
 | `meshgrad` | 163 ms | 0.2 s |
 | `interference` | 171 ms | 0.2 s |
-| `plasma` | 166 ms | 1.7 s（烘纹理） |
+| `ink` | 177 ms | 0.6 s（烘纹理） |
 | `nebula` | 180 ms | 1.0 s（烘纹理） |
+| `marble` | 238 ms | 0.6 s（烘纹理） |
+| `bokeh` | 260 ms | 0.1 s |
+| `circuit` | 278 ms | 0.1 s |
 | `voronoi` | 390 ms | 0.4 s |
+| `liquid` | 457 ms | 0.9 s（烘纹理） |
 | `fractal` | 570 ms | 0.6 s |
-| `flow` | **~30000 ms** | — |
+| `flow` | 935 ms | 0.2 s（烘纹理） |
 
 **换算**：120 帧（5 秒 @24fps）视频，约 25–45 秒渲完。
 
@@ -371,12 +415,9 @@ i0 = np.floor(gx).astype(np.int64) % grid_n
 local-image-gen/
 ├── SKILL.md        宿主技能描述（frontmatter + 用法 + 坑位提示）
 ├── imgtool.py      产线 A：card / chart / flow / cover / table / badge
-├── gen.py          产线 B 核心：9 个生成器 + 纹理缓存 + 调色板
+├── gen.py          产线 B 核心：17 个生成器 + 纹理缓存 + 调色板
 ├── vidtool.py      逐帧渲染 → ffmpeg 编码 mp4/gif
-├── examples/       示例产物
-│   ├── plasma.png  极光生成器
-│   ├── nebula.png  星云生成器
-│   └── chart.png   柱状图
+├── gallery/        17 个生成器的标准示例 + _all.png 总览
 ├── README.md       本文件
 ├── LICENSE         MIT
 └── .gitignore

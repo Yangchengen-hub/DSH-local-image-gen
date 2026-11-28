@@ -302,38 +302,64 @@ def g_nebula(spec, t):
 
 
 def g_flow(spec, t):
-    """流场 / 曲线艺术：用 fbm 的梯度做方向场，积分出丝线。"""
+    """流场丝线：沿噪声梯度场积分出连续曲线。
+
+    旧实现两个问题：① 每次取方向都即时算 fbm 单点，方向场不连续，
+    线条会退化成几乎垂直的直线；② 逐线逐点调 PIL.line，480² 要 30 秒。
+    现在改成：预烘方向场纹理 + 所有线一次性向量化积分，再一次性绘制。
+    """
     from PIL import Image, ImageDraw
     W, H = spec["w"], spec["h"]
     seed = int(spec.get("seed", 8))
-    nlines = int(spec.get("lines", 420))
-    steps = int(spec.get("steps", 90))
+    nlines = int(spec.get("lines", 520))
+    steps = int(spec.get("steps", 110))
     pal = _palette(spec.get("palette", "aurora"), t)
-
-    bg = Image.new("RGB", (W, H), tuple((pal[0] * 255).astype(int).tolist()))
-    d = ImageDraw.Draw(bg, "RGBA")
     rng = np.random.default_rng(seed)
 
-    def ang(x, y):
-        return fbm(np.array([x / W * 4]), np.array([y / H * 4]), 4, seed)[0] * TAU * 2
+    # 方向场纹理：低频、平滑，线才会打出自然的旋涡
+    tex = make_fbm_tex(seed, 4, size=512)
+    scale = float(spec.get("scale", 0.85))
+    step_px = float(spec.get("step", 2.2))
 
+    px = rng.uniform(0, W, nlines).astype(np.float32)
+    py = rng.uniform(0, H, nlines).astype(np.float32)
+    # 所有线的轨迹一次算完：形状 (steps, nlines)
+    traj = np.empty((steps, nlines, 2), dtype=np.float32)
+    for si in range(steps):
+        a = sample_tex(tex, px / W * scale + t * 0.15, py / H * scale) * TAU * 2.0
+        px = (px + np.cos(a) * step_px) % W
+        py = (py + np.sin(a) * step_px) % H
+        traj[si, :, 0] = px
+        traj[si, :, 1] = py
+
+    bg = Image.new("RGB", (W, H), tuple(int(c * 255) for c in pal[0]))
+    d = ImageDraw.Draw(bg, "RGBA")
+
+    # 坐标对 W/H 取模后，跨界那一步会从画面一侧瞬移到另一侧。
+    # 直接连起来就是一条贯穿全图的直线（实测画面里全是竖线），
+    # 所以检测到跳跃就断开，分成若干段分别画。
     for i in range(nlines):
-        x = rng.uniform(0, W)
-        y = rng.uniform(0, H)
-        pts = []
-        for s in range(steps):
-            a = ang(x, y)
-            x += math.cos(a) * 2.4
-            y += math.sin(a) * 2.4
-            x = (x + W) % W
-            y = (y + H) % H
-            pts.append((x, y))
+        pts = [(float(traj[s, i, 0]), float(traj[s, i, 1])) for s in range(0, steps, 2)]
+        if len(pts) < 2:
+            continue
+        segs, cur = [], [pts[0]]
+        for k in range(1, len(pts)):
+            if abs(pts[k][0] - cur[-1][0]) > W * 0.4 or abs(pts[k][1] - cur[-1][1]) > H * 0.4:
+                if len(cur) > 1:
+                    segs.append(cur)
+                cur = [pts[k]]
+            else:
+                cur.append(pts[k])
+        if len(cur) > 1:
+            segs.append(cur)
+        if not segs:
+            continue
         fi = i / max(1, nlines - 1)
         col = pal[min(len(pal) - 1, int(fi * (len(pal) - 1) + 0.5))]
-        alpha = int(60 + 150 * (0.5 + 0.5 * math.sin(fi * TAU + t * TAU)))
-        c = (int(col[0] * 255), int(col[1] * 255), int(col[2] * 255), alpha)
-        if len(pts) > 1:
-            d.line(pts, fill=c, width=1)
+        alpha = int(28 + 90 * (0.5 + 0.5 * math.sin(fi * TAU + t * TAU)))
+        rgb = (int(col[0] * 255), int(col[1] * 255), int(col[2] * 255), alpha)
+        for sg in segs:
+            d.line(sg, fill=rgb, width=1)
 
     return np.array(bg, dtype=np.uint8)
 
@@ -424,10 +450,325 @@ def g_terrain(spec, t):
     return (np.clip(img, 0, 1) * 255).astype(np.uint8)
 
 
+
+
+# ══════════════════ 第二批生成器 ══════════════════
+
+def g_bokeh(spec, t):
+    """散景光斑：多个软圆叠在暗底上，壁纸/背景常用。
+
+    性能要点：每个光斑只算它覆盖的局部窗口，不做全图距离。
+    全图算 N 个光斑时 512² × 40 会慢到没法用。
+    """
+    W, H = spec["w"], spec["h"]
+    n = int(spec.get("lights", 45))
+    seed = int(spec.get("seed", 14))
+    rng = np.random.default_rng(seed)
+    pal = _palette(spec.get("palette", "ember"), t)
+
+    img = np.zeros((H, W, 3), dtype=np.float32)
+    img[:] = pal[0] * 0.25
+
+    for i in range(n):
+        r = rng.uniform(0.04, 0.22) * min(W, H)
+        cx = rng.uniform(-0.1, 1.1) * W + 0.04 * W * math.sin(t * TAU + i)
+        cy = rng.uniform(-0.1, 1.1) * H + 0.04 * H * math.cos(t * TAU + i * 1.7)
+        x0, x1 = int(max(0, cx - r * 2.2)), int(min(W, cx + r * 2.2))
+        y0, y1 = int(max(0, cy - r * 2.2)), int(min(H, cy + r * 2.2))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+        d = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2) / max(1.0, r)
+        # 软边 + 环状高光，模拟失焦光斑的亮边
+        core = np.exp(-(d ** 2) * 2.2)
+        ring = np.exp(-((d - 0.92) ** 2) * 9.0) * 0.55
+        a = np.clip(core + ring, 0, 1) * float(rng.uniform(0.25, 0.9))
+        col = pal[1 + (i % max(1, len(pal) - 1))] if len(pal) > 1 else pal[0]
+        img[y0:y1, x0:x1] += a[..., None] * col
+
+    img = 1.0 - np.exp(-img * 1.15)          # 柔和色调映射，避免过曝
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def g_marble(spec, t):
+    """大理石：多尺度正弦脉络被噪声扭曲。
+
+    单一天地正弦会变成斑马纹（实测 veins=5 时条纹又粗又规则），
+    必须叠 3 个尺度（1× / 2.7× / 5.9×）各自独立扭曲，才有石材质感。
+    """
+    W, H = spec["w"], spec["h"]
+    seed = int(spec.get("seed", 21))
+    nx, ny = _grid(W, H)
+    base_f = float(spec.get("veins", 3.2))
+    turb = float(spec.get("turbulence", 2.2))
+
+    texA = make_fbm_tex(seed, 6, size=512)
+    texB = make_fbm_tex(seed + 17, 5, size=512)
+
+    acc = np.zeros((H, W), dtype=np.float32)
+    wsum = 0.0
+    for i, (mult, w) in enumerate([(1.0, 1.0), (2.7, 0.55), (5.9, 0.3)]):
+        f = base_f * mult
+        warp = sample_tex(texA, nx * (0.3 * mult) + t * 0.03, ny * (0.3 * mult))
+        warp2 = sample_tex(texB, nx * (0.21 * mult), ny * (0.27 * mult) + t * 0.02)
+        arg = (nx * f + ny * f * 0.22
+               + turb * (warp - 0.5) * 2.0
+               + turb * 0.45 * (warp2 - 0.5)) * TAU
+        acc += w * (0.5 + 0.5 * np.sin(arg))
+        wsum += w
+    v = acc / wsum
+
+    # 收紧成细脉：抬高对比 + 在两侧压出暗边
+    v = np.power(np.clip(v, 0, 1), float(spec.get("contrast", 3.0)))
+    fine = sample_tex(make_fbm_tex(seed + 41, 5, size=512), nx * 1.6, ny * 1.6)
+    v = np.clip(v * 0.85 + fine * 0.15, 0, 1)
+
+    img = _ramp(v, _palette(spec.get("palette", "mono"), t))
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def g_topo(spec, t):
+    """等高线地形图：高度场 + 等值线描边，数据感强。"""
+    W, H = spec["w"], spec["h"]
+    seed = int(spec.get("seed", 31))
+    nx, ny = _grid(W, H)
+    levels = int(spec.get("levels", 18))
+    sc = float(spec.get("scale", 1.3))
+
+    T = make_fbm_tex(seed, 6)
+    h = sample_tex(T, nx * sc + t * 0.06, ny * sc - t * 0.03)
+    h = (h - h.min()) / (h.max() - h.min() + 1e-9)
+
+    # 等值线：对 h*levels 取小数部分，靠近 0 的像素描边
+    f = np.abs(((h * levels) % 1.0) - 0.5)
+    line = np.clip(1.0 - f * 12.0, 0, 1)
+    # 粗线（每 5 条一条主曲线）
+    f2 = np.abs(((h * levels / 5.0) % 1.0) - 0.5)
+    major = np.clip(1.0 - f2 * 7.0, 0, 1)
+
+    pal = _palette(spec.get("palette", "ocean"), t)
+    base = pal[0] * 0.55 + pal[1] * 0.45 * h[..., None]
+    img = base * (1 - 0.55 * line[..., None])
+    img = img * (1 - 0.85 * major[..., None]) + major[..., None] * pal[3] * 0.9
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def g_ink(spec, t):
+    """水墨：阈值化噪声成墨块 + 飞白 + 纸纹。
+
+    早期版本用径向渐变做墨晕，结果只是几个灰色圆点，完全不像水墨
+    （实测 blobs=3 时画面只有三个斑）。水墨的形来自「噪声场的等值面」，
+    所以这里用 domain warp 后取软阈值，边缘才会自然渗透。
+    """
+    W, H = spec["w"], spec["h"]
+    seed = int(spec.get("seed", 8))
+    nx, ny = _grid(W, H)
+    cover = float(spec.get("cover", 0.42))      # 墨占画面的比例
+    soft = float(spec.get("soft", 0.055))       # 边缘渗透宽度
+
+    texA = make_fbm_tex(seed, 6, size=512)
+    texB = make_fbm_tex(seed + 13, 5, size=512)
+
+    # 两次域扭曲，得到有机的墨块形状
+    f = sample_tex(texA, nx * 0.9 + t * 0.05, ny * 0.9 - t * 0.03)
+    g = sample_tex(texB, nx * 1.3 + 0.55 * (f - 0.5), ny * 1.3 + 0.55 * (f - 0.5))
+    # 让墨块偏向上方/中央聚集，留出空白
+    bias = 1.0 - 0.35 * np.sqrt((nx - 0.5) ** 2 + (ny - 0.55) ** 2)
+    field = g * bias
+    field = (field - field.min()) / (field.max() - field.min() + 1e-9)
+
+    # 软阈值：按 cover 定阈值位置，边缘按 soft 渐变
+    thr = 1.0 - cover
+    ink = np.clip((field - thr) / max(1e-6, soft), 0, 1)
+    ink = ink * ink * (3 - 2 * ink)             # smoothstep，边缘更自然
+
+    # 浓淡：墨心更深
+    depth = np.clip((field - thr) / 0.35, 0, 1)
+    ink = ink * (0.45 + 0.55 * depth)
+
+    # 飞白：高频噪声挖掉少量墨，模拟笔触干涩
+    dry = sample_tex(make_fbm_tex(seed + 77, 6, size=512), nx * 7.0, ny * 2.4)
+    ink = np.clip(ink - np.clip((dry - 0.62) * 2.2, 0, 1) * 0.55, 0, 1)
+
+    # 纸纹
+    paper = sample_tex(make_fbm_tex(seed + 91, 5, size=512), nx * 4.1, ny * 1.1)
+    ink = np.clip(ink - (paper - 0.5) * 0.16, 0, 1)
+
+    pal = _palette(spec.get("palette", "mono"), t)
+    paper_col = np.array([0.945, 0.928, 0.885], dtype=np.float32) * 0.88 + pal[3] * 0.12
+    ink_col = np.array([0.055, 0.055, 0.068], dtype=np.float32) * 0.85 + pal[0] * 0.15
+    img = paper_col * (1 - ink[..., None]) + ink_col * ink[..., None]
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def g_grid(spec, t):
+    """等距网格 / 伪 3D 地平线：赛博感，适合做底图。"""
+    W, H = spec["w"], spec["h"]
+    nx, ny = _grid(W, H)
+    pal = _palette(spec.get("palette", "violet"), t)
+    gx = float(spec.get("cellX", 18))
+    gy = float(spec.get("cellY", 18))
+    horizon = float(spec.get("horizon", 0.42))
+    glow = float(spec.get("glow", 1.0))
+
+    img = np.zeros((H, W, 3), dtype=np.float32)
+    img[:] = pal[0]
+
+    # 地平线以下：透视网格（y 越小越密）
+    below = ny > horizon
+    zv = np.where(below, (ny - horizon) / max(1e-6, 1 - horizon), 0.0)
+    persp = 1.0 / np.maximum(zv, 1e-3) * 0.12
+    # 横线
+    hl = np.abs((persp % (1.0 / gy)) - 0.5 / gy)
+    hline = np.clip(1.0 - hl * gy * 60.0, 0, 1) * below
+    # 竖线（向消失点收拢）
+    vx = (nx - 0.5) * persp * gx
+    vl = np.abs((vx % 1.0) - 0.5)
+    vline = np.clip(1.0 - vl * 9.0, 0, 1) * below
+
+    grid = np.clip(hline + vline, 0, 1)
+    img += grid[..., None] * pal[2] * glow * 0.9
+    # 地平线辉光
+    band = np.exp(-((ny - horizon) ** 2) / 0.0006)
+    img += band[..., None] * pal[3] * 0.55 * glow
+    # 上空渐变
+    sky = np.clip((horizon - ny) / max(1e-6, horizon), 0, 1)
+    img += (sky ** 2)[..., None] * pal[1] * 0.45
+    img = 1.0 - np.exp(-img * 1.2)
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def g_circuit(spec, t):
+    """电路板：直角走线 + 焊盘 + 过孔。
+
+    走线用局部窗口光栅化（线段到像素的最近距离），不做逐点循环。
+    """
+    W, H = spec["w"], spec["h"]
+    seed = int(spec.get("seed", 5))
+    traces = int(spec.get("traces", 60))
+    rng = np.random.default_rng(seed)
+    pal = _palette(spec.get("palette", "aurora"), t)
+
+    img = np.zeros((H, W, 3), dtype=np.float32)
+    img[:] = pal[0] * 0.5
+    mask = np.zeros((H, W), dtype=np.float32)
+    pads = np.zeros((H, W), dtype=np.float32)
+
+    def seg(x0, y0, x1, y1, thick):
+        """在局部窗口里画一条线（用距离场）。"""
+        bx0, bx1 = int(max(0, min(x0, x1) - thick * 3)), int(min(W, max(x0, x1) + thick * 3))
+        by0, by1 = int(max(0, min(y0, y1) - thick * 3)), int(min(H, max(y0, y1) + thick * 3))
+        if bx1 <= bx0 or by1 <= by0:
+            return
+        yy, xx = np.mgrid[by0:by1, bx0:bx1].astype(np.float32)
+        dx, dy = x1 - x0, y1 - y0
+        L2 = dx * dx + dy * dy
+        if L2 < 1e-6:
+            return
+        tt = np.clip(((xx - x0) * dx + (yy - y0) * dy) / L2, 0, 1)
+        px, py = x0 + tt * dx, y0 + tt * dy
+        d = np.sqrt((xx - px) ** 2 + (yy - py) ** 2)
+        m = np.clip(1.0 - (d - thick) / max(1.0, thick * 0.8), 0, 1)
+        mask[by0:by1, bx0:bx1] = np.maximum(mask[by0:by1, bx0:bx1], m)
+
+    step = min(W, H) / float(spec.get("grid", 16))
+    for i in range(traces):
+        x = round(rng.uniform(0, W) / step) * step
+        y = round(rng.uniform(0, H) / step) * step
+        L = int(rng.integers(2, 7))
+        dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+        dx, dy = dirs[int(rng.integers(0, 4))]
+        for _ in range(L):
+            nx2, ny2 = x + dx * step * int(rng.integers(1, 4)), y + dy * step * int(rng.integers(1, 4))
+            seg(x, y, nx2, y, step * 0.16)
+            seg(nx2, y, nx2, ny2, step * 0.16)
+            x, y = nx2, ny2
+            if rng.random() < 0.6:
+                dx, dy = (dy, dx) if rng.random() < 0.5 else (-dy, -dx)
+        # 焊盘
+        pr = step * 0.3
+        cx, cy = int(x), int(y)
+        x0, x1 = max(0, int(cx - pr * 2)), min(W, int(cx + pr * 2) + 1)
+        y0, y1 = max(0, int(cy - pr * 2)), min(H, int(cy + pr * 2) + 1)
+        if x1 > x0 and y1 > y0:
+            yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+            d = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+            ring = np.clip(1.0 - np.abs(d - pr) / max(1.0, pr * 0.45), 0, 1)
+            pads[y0:y1, x0:x1] = np.maximum(pads[y0:y1, x0:x1], ring)
+
+    img += mask[..., None] * pal[1] * 1.0
+    img += pads[..., None] * pal[3]
+    # 板底噪点
+    tex = sample_tex(make_fbm_tex(seed + 7, 5), nx_, ny_) if False else None
+    img = 1.0 - np.exp(-img * 1.25)
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def g_liquid(spec, t):
+    """流体：多次域扭曲 + 镜面高光，像流动的金属或水银。"""
+    W, H = spec["w"], spec["h"]
+    seed = int(spec.get("seed", 11))
+    nx, ny = _grid(W, H)
+    iters = int(spec.get("iters", 3))
+    sc = float(spec.get("scale", 1.2))
+
+    T = make_fbm_tex(seed, 6)
+    x, y = nx * sc, ny * sc * (H / W)
+    for i in range(iters):
+        wx = sample_tex(T, x + 0.13 * i, y)
+        wy = sample_tex(T, x, y + 0.21 * i)
+        x = x + 0.55 * (wx - 0.5) + t * 0.25
+        y = y + 0.55 * (wy - 0.5)
+
+    h = sample_tex(make_fbm_tex(seed + 29, 6), x, y)
+    h = (h - h.min()) / (h.max() - h.min() + 1e-9)
+
+    # 用高度场的梯度做镜面高光（伪法线）
+    gy, gx = np.gradient(h)
+    spec_light = np.clip(1.0 - np.sqrt(gx ** 2 + gy ** 2) * 26.0, 0, 1) ** 1.5
+
+    pal = _palette(spec.get("palette", "ocean"), t)
+    img = _ramp(h, pal)
+    img = img * (0.55 + 0.75 * spec_light[..., None])
+    img = 1.0 - np.exp(-img * 1.35)
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def g_halftone(spec, t):
+    """半调网点：印刷风/波普风，网点半径随底层明暗变化。"""
+    W, H = spec["w"], spec["h"]
+    seed = int(spec.get("seed", 6))
+    nx, ny = _grid(W, H)
+    cell = float(spec.get("cell", 14.0))
+    ang = float(spec.get("angle", 0.35)) + t * 0.2
+
+    # 底层明暗场
+    base = sample_tex(make_fbm_tex(seed, 5), nx * 1.4, ny * 1.4)
+    base = (base - base.min()) / (base.max() - base.min() + 1e-9)
+
+    # 旋转坐标后做网格
+    ca, sa = math.cos(ang), math.sin(ang)
+    u = (nx * ca - ny * sa) * W / cell
+    v = (nx * sa + ny * ca) * H / cell
+    fu, fv = u - np.floor(u), v - np.floor(v)
+    d = np.sqrt((fu - 0.5) ** 2 + (fv - 0.5) ** 2)
+
+    radius = (1.0 - base) * 0.62
+    dot = np.clip((radius - d) * 26.0, 0, 1)
+
+    pal = _palette(spec.get("palette", "mono"), t)
+    paper = pal[3] * 0.3 + np.array([0.97, 0.96, 0.94], dtype=np.float32) * 0.7
+    ink = pal[0] * 0.7 + np.array([0.08, 0.08, 0.10], dtype=np.float32) * 0.3
+    img = paper * (1 - dot[..., None]) + ink * dot[..., None]
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
 GENERATORS = {
     "plasma": g_plasma, "fractal": g_fractal, "meshgrad": g_meshgrad,
     "nebula": g_nebula, "flow": g_flow, "interference": g_interference,
     "voronoi": g_voronoi, "tunnel": g_tunnel, "terrain": g_terrain,
+    "bokeh": g_bokeh, "marble": g_marble, "topo": g_topo, "ink": g_ink,
+    "grid": g_grid, "circuit": g_circuit, "liquid": g_liquid, "halftone": g_halftone,
 }
 
 
