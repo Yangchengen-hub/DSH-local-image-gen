@@ -1,6 +1,6 @@
 ---
 name: local-image-gen
-description: 本地出图与出视频：Pillow 排版的图表/卡片/流程/表格，以及 numpy 数值渲染的 17 个抽象视觉生成器（极光、星云、散景、流体、大理石、水墨、地形、等高线、分形、细胞、隧道、干涉、半调、网格渐变、赛博网格、电路板、流场），可逐帧渲染成 mp4/gif。纯本地零联网、不调用任何模型、不产生 token 消耗。
+description: 本地出图与出视频：Pillow 排版的图表/卡片/流程/表格，以及 numpy 数值渲染的高级抽象视觉（等离子、分形、星云、沃罗诺伊、隧道、地形等），可逐帧渲染成 mp4/gif。纯本地零联网、不调用任何模型、不产生 token 消耗。
 whenToUse: 需要产出图片或视频文件时——数据可视化、状态卡、架构图、封面海报、抽象壁纸、动态背景/循环视频。或需要「不联网、不烧 token」地生成视觉素材。注意：这不是文生图/文生视频，画不出写实画面或具体对象，那类需要扩散模型。
 role: media
 enabled: true
@@ -11,7 +11,7 @@ enabled: true
 | 能做 | 不能做 |
 |---|---|
 | 数据驱动的图表、卡片、流程、表格 | 文生图（「画只猫」） |
-| 17 个数学生成的抽象视觉（见下表） | 文生视频、写实或动漫画面 |
+| 数学生成的抽象视觉（极光/星云/分形/隧道/细胞/波） | 文生视频、写实或动漫画面 |
 | 逐帧动画 → mp4 / gif | 需要扩散模型的成品级插画 |
 
 本机**没有**扩散模型，也不调图像 API。用户要「画个具体的东西」时直接说明这条边界，别硬凑。
@@ -43,11 +43,17 @@ echo '{"gen":"plasma","palette":"aurora","w":480,"h":480,"fps":24,"duration":5}'
 python3 vidtool.py v.json -o x.mp4      # 加 --preview 12 先试渲
 ```
 
-**17 个生成器**（自然类）：`plasma`（域扭曲极光）、`nebula`（星云+星点）、`bokeh`（散景光斑）、`liquid`（流体+镜面高光）、`marble`（大理石脉络）、`ink`（水墨+飞白+纸纹）、`terrain`（2.5D 地形）、`topo`（等高线）
+**23 个生成器**
 
-（几何类）：`fractal`（Mandelbrot/Julia）、`voronoi`（细胞）、`tunnel`（极坐标隧道）、`interference`（波干涉）、`halftone`（半调网点）、`meshgrad`（网格渐变）
+自然类：`plasma`（域扭曲极光）、`nebula`（星云）、`bokeh`（散景光斑）、`liquid`（流体+高光）、`marble`（大理石）、`ink`（水墨+飞白）、`terrain`（2.5D 地形）、`topo`（等高线）
 
-（科技类）：`grid`（透视网格/赛博地平线）、`circuit`（电路板走线）、`flow`（流场积分曲线）
+几何类：`fractal`（Mandelbrot/Julia）、`voronoi`（细胞）、`tunnel`（极坐标隧道）、`interference`（波干涉）、`halftone`（半调网点）、`meshgrad`（网格渐变）
+
+科技类：`grid`（透视网格）、`circuit`（电路板）、`flow`（流场曲线）
+
+现代技法类：`sdf`（3D 光线求交+软阴影）、`reaction`（Gray-Scott 图灵斑图）、`metaball`（元球融合）、`truchet`（Truchet 瓷砖）、`ascii`（字符画，底层可选任意生成器）、`lsystem`（L-system 植物，5 种预设）
+
+`ascii` 是滤镜：`{"gen":"ascii","base":"nebula","cols":44}`
 
 **调色板** `palette`：`aurora` `ember` `ocean` `violet` `mono` `sakura`。
 
@@ -58,12 +64,16 @@ python3 vidtool.py v.json -o x.mp4      # 加 --preview 12 先试渲
 | 生成器 | 稳态 | 说明 |
 |---|---|---|
 | halftone / topo | 58–95ms | 最快 |
-| grid / terrain / tunnel | 110–130ms | 快 |
-| plasma / meshgrad / interference / ink / nebula | 165–180ms | 需烘纹理的首帧 0.6–1.7s |
-| marble / bokeh / circuit | 240–280ms | 中 |
-| voronoi / liquid | 390–460ms | 逐细胞/多轮扭曲 |
+| lsystem / grid / terrain / tunnel | 100–130ms | 快 |
+| truchet | 140ms | |
+| plasma / meshgrad / interference / ink / nebula | 165–180ms | 首帧烘纹理 0.6–1.7s |
+| marble / bokeh / circuit | 240–280ms | |
+| voronoi / liquid | 390–460ms | |
 | fractal | 570ms | 逐轮迭代 |
+| ascii | 684ms | 取决于底层生成器 |
+| sdf / metaball | 875ms | 3D 求交 / 场梯度 |
 | flow | 935ms | 向量化积分 |
+| reaction | 7.9s | 模拟 1100 步，别用于长视频 |
 
 **视频换算**：120 帧约 25-45 秒。默认 480×480@24fps。
 

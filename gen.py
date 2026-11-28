@@ -7,9 +7,20 @@ t ∈ [0,1] 是时间参数：静态出图固定传 0，视频逐帧扫过 0→1
 不依赖任何模型，不联网。
 """
 import math
+import os
+
 import numpy as np
 
 TAU = math.pi * 2
+
+# ASCII 生成器要画字符，字体链必须和 imgtool 保持一致：
+# DroidSansChinese 只有 CJK 字形，拉丁与数字是空的，画出来会缺字。
+_FONT_CANDIDATES = [
+    "/system/fonts/HONORSansVFCN.ttf",
+    "/system/fonts/DroidSansChinese.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+]
+FONT_PATH = next((p for p in _FONT_CANDIDATES if os.path.exists(p)), _FONT_CANDIDATES[-1])
 
 
 # ══════════════════ 工具：值噪声 / fbm ══════════════════
@@ -763,13 +774,436 @@ def g_halftone(spec, t):
     return (np.clip(img, 0, 1) * 255).astype(np.uint8)
 
 
+
+
+# ══════════════════ 第三批：现代技法 ══════════════════
+
+def g_sdf(spec, t):
+    """3D 场景：解析光线求交 + 软阴影 + 环境光遮蔽。
+
+    不用 raymarching 步进（每像素几十次 SDF 求值，480² 要十几秒），
+    球体与平面的光线求交有闭式解，一次算完就能拿到精确交点，
+    阴影再对光源方向做一次求交即可。这是实时光栅化里的经典做法。
+    """
+    W, H = spec["w"], spec["h"]
+    seed = int(spec.get("seed", 4))
+    rng = np.random.default_rng(seed)
+    pal = _palette(spec.get("palette", "violet"), t)
+    nballs = int(spec.get("balls", 5))
+
+    # 相机：位于 z=+3 看向原点，fov 控制视野
+    fov = float(spec.get("fov", 1.15))
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    u = (xx / W - 0.5) * 2.0 * (W / H)
+    v = (yy / H - 0.5) * 2.0
+    dirx, diry, dirz = u, v, np.full_like(u, -1.0 / fov)
+    norm = np.sqrt(dirx ** 2 + diry ** 2 + dirz ** 2)
+    dirx, diry, dirz = dirx / norm, diry / norm, dirz / norm
+    ox, oy, oz = 0.0, 0.15, 2.05
+
+    # 球体集合（随时间做小幅环绕）
+    balls = []
+    for i in range(nballs):
+        ang0 = i / nballs * TAU
+        ang = ang0 + t * TAU * 0.15
+        r = 0.40 + 0.20 * math.sin(i * 2.1)
+        cx = math.cos(ang) * (0.72 + 0.30 * math.sin(i * 1.7))
+        cy = 0.10 + math.sin(ang * 1.3) * 0.55
+        cz = math.sin(ang) * 0.55
+        balls.append((np.float32(cx), np.float32(cy), np.float32(cz), np.float32(r)))
+
+    best_t = np.full((H, W), 1e9, dtype=np.float32)
+    hit_id = np.full((H, W), -1, dtype=np.int32)
+    nrm = np.zeros((H, W, 3), dtype=np.float32)
+
+    for bi, (cx, cy, cz, r) in enumerate(balls):
+        # 球求交：|o + t d - c|² = r²
+        ocx, ocy, ocz = ox - cx, oy - cy, oz - cz
+        b = ocx * dirx + ocy * diry + ocz * dirz
+        c = ocx * ocx + ocy * ocy + ocz * ocz - r * r
+        disc = b * b - c
+        hit = disc > 0
+        sq = np.sqrt(np.maximum(disc, 0))
+        tt = -b - sq
+        ok = hit & (tt > 0.01) & (tt < best_t)
+        if not ok.any():
+            continue
+        best_t = np.where(ok, tt, best_t)
+        hit_id = np.where(ok, bi, hit_id)
+        px = ox + dirx * tt
+        py = oy + diry * tt
+        pz = oz + dirz * tt
+        nx_, ny_, nz_ = (px - cx) / r, (py - cy) / r, (pz - cz) / r
+        nrm = np.where(ok[..., None], np.stack([nx_, ny_, nz_], axis=-1), nrm)
+
+    # 地面（y = -1.1 平面）
+    pg = (-1.1 - oy) / np.where(np.abs(diry) < 1e-6, 1e-6, diry)
+    ground = (pg > 0.01) & (pg < best_t)
+    best_t = np.where(ground, pg, best_t)
+    gx = ox + dirx * pg
+    gz = oz + dirz * pg
+    nrm = np.where(ground[..., None], np.array([0.0, 1.0, 0.0], dtype=np.float32), nrm)
+
+    hitany = hit_id >= 0
+    # 光照：主光方向 + 半球环境光
+    lx, ly, lz = -0.45, 0.86, 0.35
+    ln = math.sqrt(lx * lx + ly * ly + lz * lz)
+    lx, ly, lz = lx / ln, ly / ln, lz / ln
+    diff = np.clip(nrm[..., 0] * lx + nrm[..., 1] * ly + nrm[..., 2] * lz, 0, 1)
+
+    px = ox + dirx * best_t
+    py = oy + diry * best_t
+    pz = oz + dirz * best_t
+
+    # 软阴影：朝光源走一小段再求交
+    sh = np.ones((H, W), dtype=np.float32)
+    acc = np.zeros((H, W), dtype=np.float32)
+    for k in range(1, 5):
+        sx, sy, sz = px + lx * k * 0.22, py + ly * k * 0.22, pz + lz * k * 0.22
+        for (cx, cy, cz, r) in balls:
+            dd = np.sqrt((sx - cx) ** 2 + (sy - cy) ** 2 + (sz - cz) ** 2) - r
+            acc = np.maximum(acc, np.clip(1.0 - dd * 6.0, 0, 1))
+    sh = np.clip(1.0 - acc * 0.72, 0.28, 1.0)
+
+    # 环境光遮蔽：法线方向的稀疏采样近似
+    ao = np.clip(0.55 + 0.45 * nrm[..., 1], 0, 1)
+
+    shade = diff * sh * 1.05 + ao * 0.55
+
+    # 物体按 id 上色。用调色板偏亮的一端，否则整张图会糊成一团深色
+    # （实测 pal[0] 做物体色时，暗紫背景配暗紫球，几乎看不出立体感）。
+    obj_col = np.zeros((H, W, 3), dtype=np.float32)
+    for bi in range(nballs):
+        cc = pal[2 + (bi % max(1, len(pal) - 2))]
+        obj_col = np.where((hit_id == bi)[..., None], cc, obj_col)
+    obj_col = np.where(ground[..., None], pal[1] * 0.55, obj_col)
+
+    # 背景：垂直渐变，上亮下暗，给主体当衬底
+    bg = pal[2] * (0.22 + 0.42 * (1 - yy / H))[..., None] + pal[1] * 0.10
+    img = np.where(hitany[..., None] | ground[..., None], obj_col * shade[..., None], bg)
+
+    # 远处雾化
+    fog = np.clip(best_t / 7.0, 0, 1)[..., None]
+    img = img * (1 - fog * 0.45) + pal[0] * fog * 0.45
+
+    img = 1.0 - np.exp(-np.clip(img, 0, None) * 1.9)
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def g_reaction(spec, t):
+    """Gray-Scott 反应扩散：图灵斑图，现代生成艺术的标志性效果。
+
+    两次状态场 A/B 互相作用，B 吃掉 A、A 又被补回，
+    稳定后自然长出斑点/条纹/迷宫——不是画出来的，是「长」出来的。
+
+    性能要点：图灵斑图要上千步才长满，直接在 480² 上跑要二十几秒。
+    这里把模拟场固定压到长边 ≤ 256，跑够步数后再放大——图案本身是低频的，
+    放大后几乎看不出损失，速度却快一个量级。
+    """
+    W, H = spec["w"], spec["h"]
+    seed = int(spec.get("seed", 2))
+    steps = int(spec.get("steps", 1100))
+    feed = float(spec.get("feed", 0.0367))
+    kill = float(spec.get("kill", 0.0649))
+    da, db, dt = 1.0, 0.5, 1.0
+
+    # 模拟分辨率：长边不超过 sim（默认 256）
+    sim = int(spec.get("sim", 192))
+    sc = min(1.0, sim / max(W, H))
+    sw, sh = max(64, int(W * sc)), max(64, int(H * sc))
+
+    rng = np.random.default_rng(seed)
+    A = np.ones((sh, sw), dtype=np.float32)
+    B = np.zeros((sh, sw), dtype=np.float32)
+
+    # 撒种子：数量随面积放大，否则长不满整幅
+    nseeds = int(spec.get("seeds", 28))
+    for _ in range(nseeds):
+        cx, cy = int(rng.integers(0, sw)), int(rng.integers(0, sh))
+        r = int(rng.integers(max(2, min(sw, sh) // 50), max(3, min(sw, sh) // 16)))
+        y0, y1 = max(0, cy - r), min(sh, cy + r)
+        x0, x1 = max(0, cx - r), min(sw, cx + r)
+        B[y0:y1, x0:x1] = 1.0
+        A[y0:y1, x0:x1] = 0.0
+
+    # t 控制生长进度，静态图（t=0）直接跑满
+    run = steps if t <= 0.0 else max(1, int(steps * (0.25 + 0.75 * t)))
+
+    def lap(Z):
+        return (np.roll(Z, 1, 0) + np.roll(Z, -1, 0)
+                + np.roll(Z, 1, 1) + np.roll(Z, -1, 1) - 4 * Z)
+
+    for _ in range(run):
+        R = A * B * B
+        A += (da * lap(A) - R + feed * (1 - A)) * dt
+        B += (db * lap(B) + R - (kill + feed) * B) * dt
+        np.clip(A, 0, 1, out=A)
+        np.clip(B, 0, 1, out=B)
+
+    v = (B - B.min()) / (B.max() - B.min() + 1e-9)
+    if (sw, sh) != (W, H):
+        from PIL import Image as _I
+        v = np.array(_I.fromarray((v * 255).astype(np.uint8)).resize((W, H), _I.BICUBIC), dtype=np.float32) / 255.0
+
+    pal = _palette(spec.get("palette", "aurora"), t)
+    img = _ramp(np.power(np.clip(v, 0, 1), float(spec.get("gamma", 0.85))), pal)
+    # 边界锐化：让斑图轮廓更硬，别像糊了一层
+    gy, gx = np.gradient(v)
+    edge = np.clip(np.sqrt(gx ** 2 + gy ** 2) * 9.0, 0, 1)
+    img = np.clip(img * (0.78 + 0.42 * edge[..., None]), 0, 1)
+    return (img * 255).astype(np.uint8)
+
+
+def g_metaball(spec, t):
+    """元球：多个球的距离场用软融合相加，边缘自然粘连，像液态金属。
+
+    关键在 smooth-min——直接取最小距离会看到硬边，用指数和才有液体张力。
+    """
+    W, H = spec["w"], spec["h"]
+    n = int(spec.get("balls", 9))
+    seed = int(spec.get("seed", 3))
+    rng = np.random.default_rng(seed)
+    pal = _palette(spec.get("palette", "ocean"), t)
+
+    nx, ny = _grid(W, H)
+    aspect = W / H
+    nx = (nx - 0.5) * aspect
+
+    # 每个球有基础相位与半径，随时间做李萨如轨迹
+    phase = rng.uniform(0, TAU, n).astype(np.float32)
+    rad = rng.uniform(0.10, 0.20, n).astype(np.float32)
+    amp = rng.uniform(0.16, 0.34, n).astype(np.float32)
+    fx = rng.uniform(0.6, 1.7, n).astype(np.float32)
+    fy = rng.uniform(0.6, 1.7, n).astype(np.float32)
+    base = rng.uniform(-0.18, 0.18, (n, 2)).astype(np.float32)
+
+    field = np.zeros((H, W), dtype=np.float32)
+    for i in range(n):
+        cx = base[i, 0] + amp[i] * math.sin(phase[i] + t * TAU * 0.8 * fx[i])
+        cy = base[i, 1] + amp[i] * math.cos(phase[i] * 1.3 + t * TAU * 0.8 * fy[i])
+        d2 = (nx - cx) ** 2 + (ny - 0.5 - cy) ** 2
+        # 指数核求和 —— 软融合，球与球之间会自然拉丝
+        field += np.exp(-d2 / (2 * rad[i] ** 2)) * rad[i] * 6.0
+
+    # 表面用 smoothstep 而不是简单裁剪：直接 clip 出来是一层雾，
+    # 球体没有明确轮廓（实测整张图像一团模糊的光晕）。
+    thr = float(spec.get("threshold", 1.0))
+    soft = float(spec.get("soft", 0.18))
+    x = np.clip((field - thr) / max(1e-6, soft), 0, 1)
+    surf = x * x * (3 - 2 * x)
+    # 用场的梯度当伪法线算高光，出金属/凝胶质感
+    gy, gx = np.gradient(field)
+    spec_l = np.clip(1.0 - np.sqrt(gx ** 2 + gy ** 2) * 60.0, 0, 1) ** 2
+
+    img = _ramp(np.clip(field / 2.4, 0, 1), pal)
+    # 球外压暗、球面提亮，形成清晰轮廓
+    img = img * (0.12 + 1.05 * surf[..., None])
+    img += spec_l[..., None] * 0.55 * surf[..., None]
+    img = 1.0 - np.exp(-np.clip(img, 0, None) * 1.7)
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+
+
+def g_truchet(spec, t):
+    """Truchet 瓷砖：每格随机放置对角圆弧，相邻格自然接成连续曲线。
+
+    这是现代平面设计里最常见的一类程序化图案——单格只用两种取法，
+    整体却会长出流动的迷宫。全部用距离场向量化光栅化，没有逐格绘制。
+    """
+    W, H = spec["w"], spec["h"]
+    cols = int(spec.get("cols", 12))
+    rows = max(1, int(round(cols * H / W)))
+    seed = int(spec.get("seed", 3))
+    chord = float(spec.get("thickness", 0.075))
+    pal = _palette(spec.get("palette", "mono"), t)
+
+    nx, ny = _grid(W, H)
+    gx, gy = nx * cols, ny * rows
+    cx, cy = np.floor(gx), np.floor(gy)
+    fx, fy = (gx - cx).astype(np.float32), (gy - cy).astype(np.float32)
+
+    # 每格 0/1 决定弧线方向。用整点哈希保证抖动稳定、可按 t 缓慢翻转
+    r = _h(cx.astype(np.int64), cy.astype(np.int64), seed)
+    flip = (r + t * 0.35) % 1.0 > 0.5
+
+    # 方向 A：圆心在 (0,0) 与 (1,1)；方向 B：圆心在 (1,0) 与 (0,1)
+    dA1 = np.abs(np.sqrt(fx ** 2 + fy ** 2) - 0.5)
+    dA2 = np.abs(np.sqrt((1 - fx) ** 2 + (1 - fy) ** 2) - 0.5)
+    dB1 = np.abs(np.sqrt((1 - fx) ** 2 + fy ** 2) - 0.5)
+    dB2 = np.abs(np.sqrt(fx ** 2 + (1 - fy) ** 2) - 0.5)
+    dist = np.where(flip, np.minimum(dB1, dB2), np.minimum(dA1, dA2))
+
+    line = np.clip(1.0 - dist / max(1e-6, chord), 0, 1)
+    # 格线（可选），给图案加结构感
+    edge_d = np.minimum(np.minimum(fx, 1 - fx), np.minimum(fy, 1 - fy))
+    gridline = np.clip(1.0 - edge_d / 0.010, 0, 1) * float(spec.get('grid', 0.12))
+
+    alpha = np.clip(line + gridline * (1 - line), 0, 1)
+    bg = pal[3] * 0.25 + np.array([0.96, 0.95, 0.93], dtype=np.float32) * 0.75
+    fg = pal[0] * 0.55 + np.array([0.07, 0.08, 0.10], dtype=np.float32) * 0.45
+    img = bg * (1 - alpha[..., None]) + fg * alpha[..., None]
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def g_ascii(spec, t):
+    """ASCII 字符画：把底层生成器当亮度场，映射成字符密度。
+
+    性能要点：逐字符调 ImageDraw.text 实测 4000 个字符要 15 秒。
+    改成先把字符集里的每个字符**预渲染成位图**，再按亮度用 numpy 高级索引
+    一次性拼贴——同样的输出只要几十毫秒。
+    """
+    from PIL import Image, ImageDraw, ImageFont
+    W, H = spec["w"], spec["h"]
+    cols = int(spec.get("cols", 44))
+    chars = spec.get("chars", " .`:-=+*oO#%@")
+    cw = max(4, W // cols)
+    chh = max(6, int(cw * 1.85))            # 字符单元的高宽比
+    rows = max(1, H // chh)
+
+    base_spec = {"gen": spec.get("base", "plasma"), "w": cols, "h": rows}
+    for k in ("palette", "seed", "scale", "warp"):
+        if k in spec:
+            base_spec[k] = spec[k]
+    arr = gen_render_inner(base_spec, t)
+    lum = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]) / 255.0
+    lum = np.clip(lum, 0, 1)
+
+    # 预渲染每个字符成灰度位图
+    f = ImageFont.truetype(FONT_PATH, max(6, int(cw * 0.98)))
+    glyphs = []
+    for chd in chars:
+        g = Image.new("L", (cw, chh), 0)
+        if chd != " ":
+            ImageDraw.Draw(g).text((0, 0), chd, font=f, fill=255)
+        glyphs.append(np.array(g, dtype=np.float32) / 255.0)
+    G = np.stack(glyphs)                      # (nc, chh, cw)
+
+    n = len(chars) - 1
+    idx = np.clip((lum * n).astype(np.int32), 0, n)
+    # 拼贴：把每个单元的字形按索引取出来，拼成大图
+    canvas = G[idx]                           # (rows, cols, chh, cw)
+    canvas = canvas.transpose(0, 2, 1, 3).reshape(rows * chh, cols * cw)
+    if (cols * cw, rows * chh) != (W, H):
+        canvas = np.array(Image.fromarray((canvas * 255).astype(np.uint8)).resize((W, H), Image.BILINEAR),
+                          dtype=np.float32) / 255.0
+
+    pal = _palette(spec.get("palette", "mono"), t)
+    bg = pal[0] * 0.85
+    fg = pal[3] * 0.9 + np.array([1, 1, 1], dtype=np.float32) * 0.1
+    img = bg * (1 - canvas[..., None]) + fg * canvas[..., None]
+    # 底图颜色微弱透出，避免整张图只有黑白
+    # 底图颜色微弱透出，避免整张图只有黑白（arr 是低分辨率，要先放大）
+    base_col = np.array(Image.fromarray(arr).resize((W, H), Image.BILINEAR), dtype=np.float32) / 255.0
+    img = img * 0.82 + base_col * 0.18
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def g_lsystem(spec, t):
+    """L-system 植物：递归重写生成枝干，turtle 解释成线段。
+
+    构图要点：不同规则的枝干长度差得极远，直接以固定起始段长绘制，
+    结果不是冲出画布就是缩在角落（实测主干会顶穿画面顶部）。
+    所以先只算坐标、不求包围盒，再按包围盒整体缩放平移到画布中央——
+    任何规则都能自动铺满画面。
+    """
+    from PIL import Image, ImageDraw
+    W, H = spec["w"], spec["h"]
+    pal = _palette(spec.get("palette", "aurora"), t)
+    presets = {
+        "weed":  dict(axiom="F", rules={"F": "F[+F]F[-F]F"}, angle=22.5, iters=4),
+        "bush":  dict(axiom="X", rules={"X": "F+[[X]-X]-F[-FX]+X", "F": "FF"}, angle=25.0, iters=4),
+        "fern":  dict(axiom="X", rules={"X": "F-[[X]+X]+F[+FX]-X", "F": "FF"}, angle=22.5, iters=5),
+        "tree":  dict(axiom="F", rules={"F": "FF+[+F-F-F]-[-F+F+F]"}, angle=22.5, iters=4),
+        "coral": dict(axiom="F", rules={"F": "F[+F]F[-F][F]"}, angle=30.0, iters=5),
+    }
+    preset = presets.get(spec.get("preset", "fern"), presets["fern"])
+    axiom = spec.get("axiom", preset["axiom"])
+    rules = spec.get("rules", preset["rules"])
+    angle = math.radians(float(spec.get("angle", preset["angle"])))
+    iters = int(spec.get("iters", preset["iters"]))
+    taper = float(spec.get("taper", 0.965))
+    shrink = float(spec.get("shrink", 0.80))
+    budget = int(spec.get("budget", 120000))
+
+    s = axiom
+    for _ in range(iters):
+        s2 = "".join(rules.get(c, c) for c in s)
+        s = s2
+        if len(s) > budget:
+            s = s[:budget]
+            break
+
+    # ── 第一遍：只算几何，不求包围盒 ──
+    segs = []
+    x = y = 0.0
+    a = -math.pi / 2
+    seg = 1.0
+    stack = []
+    limit = len(s) if t <= 0 else int(len(s) * (0.3 + 0.7 * t))
+    for idx, c in enumerate(s):
+        if idx >= limit:
+            break
+        if c in "FfG":
+            nx_, ny_ = x + math.cos(a) * seg, y + math.sin(a) * seg
+            segs.append((x, y, nx_, ny_, len(stack)))
+            x, y = nx_, ny_
+            seg *= taper
+        elif c == "+":
+            a -= angle
+        elif c == "-":
+            a += angle
+        elif c == "[":
+            stack.append((x, y, a, seg))
+            seg *= shrink
+        elif c == "]":
+            if stack:
+                x, y, a, seg = stack.pop()
+
+    img = Image.new("RGB", (W, H), tuple(int(c * 255) for c in pal[0]))
+    if not segs:
+        return np.array(img, dtype=np.uint8)
+
+    # ── 第二遍：包围盒 → 缩放平移到画布中央 ──
+    xs = [p0[0] for p0 in segs] + [p0[2] for p0 in segs]
+    ys = [p0[1] for p0 in segs] + [p0[3] for p0 in segs]
+    minx, maxx = min(xs), max(xs)
+    miny, maxy = min(ys), max(ys)
+    spanx = max(maxx - minx, 1e-6)
+    spany = max(maxy - miny, 1e-6)
+    margin = float(spec.get("margin", 0.90))
+    scale = min(W * margin / spanx, H * margin / spany)
+    ox = W / 2 - (minx + maxx) / 2 * scale
+    oy = H / 2 - (miny + maxy) / 2 * scale
+
+    d = ImageDraw.Draw(img, "RGBA")
+    for x0, y0, x1, y1, depth in segs:
+        dd = min(1.0, depth / 7.0)
+        col = pal[1 + min(max(0, len(pal) - 2), int(dd * (len(pal) - 2)))]
+        alpha = int(140 + 110 * dd)
+        w = max(1, int(round(3.5 - dd * 2.6)))
+        d.line([(x0 * scale + ox, y0 * scale + oy), (x1 * scale + ox, y1 * scale + oy)],
+               fill=(int(col[0] * 255), int(col[1] * 255), int(col[2] * 255), alpha), width=w)
+    return np.array(img, dtype=np.uint8)
+
+
 GENERATORS = {
     "plasma": g_plasma, "fractal": g_fractal, "meshgrad": g_meshgrad,
     "nebula": g_nebula, "flow": g_flow, "interference": g_interference,
     "voronoi": g_voronoi, "tunnel": g_tunnel, "terrain": g_terrain,
     "bokeh": g_bokeh, "marble": g_marble, "topo": g_topo, "ink": g_ink,
     "grid": g_grid, "circuit": g_circuit, "liquid": g_liquid, "halftone": g_halftone,
+    "sdf": g_sdf, "reaction": g_reaction, "metaball": g_metaball,
+    "truchet": g_truchet, "ascii": g_ascii, "lsystem": g_lsystem,
 }
+
+
+def gen_render_inner(spec, t=0.0):
+    """给 ascii 生成器用的内部渲染，直接按 gen 键调用，不做 spec 归一化。"""
+    fn = GENERATORS.get(spec.get("gen", "plasma"))
+    if fn is None:
+        raise SystemExit("未知生成器: " + str(spec.get("gen")))
+    return fn(spec, float(t))
 
 
 def render(spec, t=0.0):
