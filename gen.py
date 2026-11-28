@@ -586,11 +586,11 @@ def g_marble(spec, t):
 
     acc = np.zeros((H, W), dtype=np.float32)
     wsum = 0.0
-    for i, (mult, w) in enumerate([(1.0, 1.0), (2.7, 0.55), (5.9, 0.3)]):
+    for i, (mult, w) in enumerate([(1.0, 1.0), (2.3, 0.62), (4.7, 0.40), (9.1, 0.22)]):
         f = base_f * mult
         warp = sample_tex(texA, nx * (0.3 * mult) + t * 0.03, ny * (0.3 * mult))
         warp2 = sample_tex(texB, nx * (0.21 * mult), ny * (0.27 * mult) + t * 0.02)
-        arg = (nx * f + ny * f * 0.22
+        arg = (nx * f * math.cos(0.5 + i * 0.7) + ny * f * math.sin(0.5 + i * 0.7)
                + turb * (warp - 0.5) * 2.0
                + turb * 0.45 * (warp2 - 0.5)) * TAU
         acc += w * (0.5 + 0.5 * np.sin(arg))
@@ -959,23 +959,19 @@ def g_sdf(spec, t):
 
 
 def g_reaction(spec, t):
-    """Gray-Scott 反应扩散：图灵斑图，现代生成艺术的标志性效果。
+    """Gray-Scott 反应扩散：图灵斑图。
 
-    两次状态场 A/B 互相作用，B 吃掉 A、A 又被补回，
-    稳定后自然长出斑点/条纹/迷宫——不是画出来的，是「长」出来的。
-
-    性能要点：图灵斑图要上千步才长满，直接在 480² 上跑要二十几秒。
-    这里把模拟场固定压到长边 ≤ 256，跑够步数后再放大——图案本身是低频的，
-    放大后几乎看不出损失，速度却快一个量级。
+    返工点：初版用 seeds=60 疯狂撒种 + 紫底，结果是一片紫上浮着稀疏裂纹，
+    既不像斑图也很突兀。图灵斑图要的是**均匀细密的迷宫纹**，
+    所以撒种要少而均匀、迭代要够、配色用低对比双色调。
     """
     W, H = spec["w"], spec["h"]
     seed = int(spec.get("seed", 2))
-    steps = int(spec.get("steps", 1100))
+    steps = int(spec.get("steps", 1400))
     feed = float(spec.get("feed", 0.0367))
     kill = float(spec.get("kill", 0.0649))
     da, db, dt = 1.0, 0.5, 1.0
 
-    # 模拟分辨率：长边不超过 sim（默认 256）
     sim = int(spec.get("sim", 192))
     sc = min(1.0, sim / max(W, H))
     sw, sh = max(64, int(W * sc)), max(64, int(H * sc))
@@ -984,17 +980,17 @@ def g_reaction(spec, t):
     A = np.ones((sh, sw), dtype=np.float32)
     B = np.zeros((sh, sw), dtype=np.float32)
 
-    # 撒种子：数量随面积放大，否则长不满整幅
-    nseeds = int(spec.get("seeds", 28))
+    # 撒种要少而均匀：几颗小种子足够长满，撒太多会提前饱和成大片同色
+    nseeds = int(spec.get("seeds", 6))
     for _ in range(nseeds):
-        cx, cy = int(rng.integers(0, sw)), int(rng.integers(0, sh))
-        r = int(rng.integers(max(2, min(sw, sh) // 50), max(3, min(sw, sh) // 16)))
+        cx = int(rng.integers(sh * 0 + sw // 5, sw - sw // 5))
+        cy = int(rng.integers(sh // 5, sh - sh // 5))
+        r = max(2, min(sw, sh) // 28)
         y0, y1 = max(0, cy - r), min(sh, cy + r)
         x0, x1 = max(0, cx - r), min(sw, cx + r)
         B[y0:y1, x0:x1] = 1.0
         A[y0:y1, x0:x1] = 0.0
 
-    # t 控制生长进度，静态图（t=0）直接跑满
     run = steps if t <= 0.0 else max(1, int(steps * (0.25 + 0.75 * t)))
 
     def lap(Z):
@@ -1011,14 +1007,27 @@ def g_reaction(spec, t):
     v = (B - B.min()) / (B.max() - B.min() + 1e-9)
     if (sw, sh) != (W, H):
         from PIL import Image as _I
-        v = np.array(_I.fromarray((v * 255).astype(np.uint8)).resize((W, H), _I.BICUBIC), dtype=np.float32) / 255.0
+        v = np.array(_I.fromarray((v * 255).astype(np.uint8)).resize((W, H), _I.BICUBIC),
+                     dtype=np.float32) / 255.0
 
+    # 低对比双色调：底色用调色板暗端，斑纹用中间色。
+    # 原来直接 _ramp 到高饱和紫，反差过大显得突兀。
     pal = _palette(spec.get("palette", "aurora"), t)
-    img = _ramp(np.power(np.clip(v, 0, 1), float(spec.get("gamma", 0.85))), pal)
-    # 边界锐化：让斑图轮廓更硬，别像糊了一层
+    bgc = pal[0] * 0.75 + pal[1] * 0.25
+    fgc = pal[2] * 0.62 + pal[3] * 0.38
+    fg = np.power(np.clip(v, 0, 1), float(spec.get("gamma", 0.92)))
+    img = bgc[None, None, :] * (1 - fg[..., None]) + fgc[None, None, :] * fg[..., None]
+
+    # 把 v 当高度场做一次斜向光照，斑纹立刻有凹凸起伏，
+    # 否则整张是均匀布纹、非常平。
     gy, gx = np.gradient(v)
-    edge = np.clip(np.sqrt(gx ** 2 + gy ** 2) * 9.0, 0, 1)
-    img = np.clip(img * (0.78 + 0.42 * edge[..., None]), 0, 1)
+    lx, ly = -0.62, -0.55
+    shade = np.clip(0.86 - (gx * lx + gy * ly) * 22.0, 0.45, 1.45)
+    img = np.clip(img * shade[..., None], 0, 1)
+
+    # 边缘提亮，纹路更清晰
+    edge = np.clip(np.sqrt(gx ** 2 + gy ** 2) * 4.5, 0, 1)
+    img = np.clip(img + edge[..., None] * fgc * 0.22, 0, 1)
     return (img * 255).astype(np.uint8)
 
 
@@ -1907,49 +1916,51 @@ def g_poster(spec, t):
 
 
 def g_shapegrammar(spec, t):
-    """形状文法：矩形递归分裂，长成建筑立面或抽象构成。
+    """形状文法：矩形递归分裂。
 
-    这是 split grammar 的核心思路——一条「大形 → 若干小形」的规则反复套用，
-    就会长出有层次的结构。每个矩形按概率水平/垂直切分，切分比例带随机扰动。
+    返工点：初版每个叶子从调色板随便挑色，粉、深紫、灰白混在一起，
+    非常突兀。现在改成**同色系明度阶**——只用一个主色，
+    叶子按深度取不同明度，整体才像一个设计作品而不是色块拼盘。
     """
     from PIL import Image, ImageDraw
     W, H = spec["w"], spec["h"]
     seed = int(spec.get("seed", 6))
     rng = np.random.default_rng(seed)
-    pal = _palette(spec.get("palette", "mono"), t)
-    depth = int(spec.get("depth", 5))
-    split_p = float(spec.get("split", 0.72))
-    gap = float(spec.get("gap", 0.004))
+    pal = _palette(spec.get("palette", "violet"), t)
+    depth = int(spec.get("depth", 6))
+    split_p = float(spec.get("split", 0.88))
+    gap = float(spec.get("gap", 0.016))
 
     img = Image.new("RGB", (W, H), tuple(int(c * 255) for c in pal[0]))
     d = ImageDraw.Draw(img)
 
-    def shade(c, f):
-        return (max(0, min(255, int(c[0] * 255 * f))),
-                max(0, min(255, int(c[1] * 255 * f))),
-                max(0, min(255, int(c[2] * 255 * f))))
+    # 主色 + 明度阶
+    main = pal[2]
+    accent = pal[3]
+
+    def mix(f):
+        base = main * (1 - f) + accent * f
+        return (max(0, min(255, int(base[0] * 255))),
+                max(0, min(255, int(base[1] * 255))),
+                max(0, min(255, int(base[2] * 255))))
+
+    line_col = tuple(int(c * 255) for c in (pal[0] * 0.55))
 
     def rec(x, y, w, h, dep):
-        if dep <= 0 or w < 6 or h < 6 or rng.random() > split_p:
-            # 叶子：填一块颜色，留缝形成格律感
-            fi = 1 + int(rng.integers(0, max(1, len(pal) - 1)))
-            f = 0.45 + 0.75 * rng.random()
-            col = shade(pal[fi], f)
+        if dep <= 0 or w < 10 or h < 10 or rng.random() > split_p:
+            # 明度由深度与位置决定，不用随机色相
+            f = 0.18 + 0.62 * (dep / max(1, depth)) + 0.20 * rng.random()
             g = w * gap
-            d.rectangle([x + g, y + g, x + w - g, y + h - g], fill=col)
-            # 部分叶子加一条内线，模拟窗棂/分割
-            if rng.random() < 0.35 and w > 16 and h > 16:
+            d.rectangle([x + g, y + g, x + w - g, y + h - g], fill=mix(min(1.0, f)))
+            # 细分隔线：统一用暗色，形成格律
+            if w > 20 and h > 20 and rng.random() < 0.5:
                 if w > h:
-                    d.line([(x + w * 0.5, y + g), (x + w * 0.5, y + h - g)],
-                           fill=shade(pal[0], 1.0), width=max(1, int(w * 0.02)))
+                    d.line([(x + w * 0.5, y + g), (x + w * 0.5, y + h - g)], fill=line_col, width=1)
                 else:
-                    d.line([(x + g, y + h * 0.5), (x + w - g, y + h * 0.5)],
-                           fill=shade(pal[0], 1.0), width=max(1, int(h * 0.02)))
+                    d.line([(x + g, y + h * 0.5), (x + w - g, y + h * 0.5)], fill=line_col, width=1)
             return
-        # 分割：横切或竖切，比例带扰动
-        ratio = 0.34 + 0.32 * rng.random()
+        ratio = 0.36 + 0.28 * rng.random()
         if w >= h:
-            # 竖切
             w1 = w * ratio
             rec(x, y, w1, h, dep - 1)
             rec(x + w1, y, w - w1, h, dep - 1)
@@ -1961,10 +1972,6 @@ def g_shapegrammar(spec, t):
     rec(0, 0, float(W), float(H), depth)
     return np.array(img, dtype=np.uint8)
 
-
-
-
-# ══════════════════ 第六批：材质与体积 ══════════════════
 
 def g_liquidglass(spec, t):
     """液态玻璃（Liquid Glass）：透明玻璃体折射背景 + 边缘菲涅尔高光。
@@ -2087,7 +2094,7 @@ def g_chrome(spec, t):
         # 环境带要「硬」：正弦的柔边反射出来是雾，
         # 用高次幂把波峰压成窄亮带，才有金属那种一条条高光。
         v = np.sin(u * math.pi * 2.0) * 0.5 + 0.5
-        return np.power(v, 6.0)
+        return np.power(v, 3.0)
 
     tint = pal[2] * 0.25 + np.array([0.90, 0.92, 0.96], np.float32) * 0.75
     envv = env_at(nxs * 1.10 + nys * 0.30 + 0.10)
@@ -2098,8 +2105,10 @@ def g_chrome(spec, t):
     # 注意：这里不能再用 pow(Rz, k) 当高光。
     # 球心处 Rz≡1，那一项会把整个画面钉在 1.0，结果 std=0（实测四组参数全白）。
     # 金属的亮部必须由「法线转向环境亮带」产生，也就是 envv 与 sky 两项。
-    col = tint * (0.08 + 0.86 * envv)[..., None]
-    col = col * (0.30 + 0.85 * sky[..., None])
+    # 基础亮度不能太低：envv 只在波峰为 1，其余接近 0，
+    # 0.08 的底加上后段压缩会让整张图暗成一团（实测 mean≈20）。
+    col = tint * (0.24 + 0.76 * envv)[..., None]
+    col = col * (0.42 + 0.72 * sky[..., None])
 
     # 菲涅尔：轮廓处补亮，给球体明确边沿
     fres = np.power(np.clip(1.0 - Rz, 0, 1), 2.4) * 0.42
@@ -2107,7 +2116,8 @@ def g_chrome(spec, t):
 
     col = np.clip(col, 0, 1)
     # 锐化交界：金属的明暗过渡很短
-    col = np.clip((col - 0.30) * 1.9 + 0.12, 0, 1)
+    col = np.clip(col * 1.18 + 0.05, 0, 1)
+    col = np.clip((col - 0.14) * 1.38 + 0.16, 0, 1)
     return (col * 255).astype(np.uint8)
 
 
@@ -2376,7 +2386,7 @@ def g_smoke(spec, t):
     # 横向从源头扩散
     spread = np.exp(-((nx - srcx) ** 2) / (0.06 + (1 - ny) * 0.22))
     a = np.clip((dens - 0.30) * density * 5.0, 0, 1) * falloff * spread
-    a = np.clip(a * 1.35, 0, 1)
+    a = np.clip(a * 1.20, 0, 1)
 
     # 光照：从左上方打，用偏移采样估算遮蔽
     ds = sample_tex(texA, sx * 1.5 - 0.05, sy * 1.5 - 0.05)
