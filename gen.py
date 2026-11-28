@@ -2262,6 +2262,248 @@ def g_glasscaustic(spec, t):
     return (np.clip(img, 0, 1) * 255).astype(np.uint8)
 
 
+
+
+# ══════════════════ 第八批：烟 / 火 / 极光 / 水面 / 泛光 ══════════════════
+
+def _blackbody(temp):
+    """温度(0-1) → RGB，近似黑体辐射：暗红→橙→黄→白。"""
+    t = np.clip(temp, 0, 1)
+    r = np.clip(t * 2.6, 0, 1)
+    g = np.clip((t - 0.28) * 2.4, 0, 1)
+    b = np.clip((t - 0.68) * 2.6, 0, 1)
+    return np.stack([r, g, b], axis=-1)
+
+
+def g_smoke(spec, t):
+    """烟雾：上浮的卷曲噪声，密度沿高度衰减。
+
+    和 volumetric 的区别是「定向」——烟有明确的上升方向，
+    所以采样坐标随高度做水平偏移，形成左右摇摆的烟柱。
+    """
+    W, H = spec["w"], spec["h"]
+    seed = int(spec.get("seed", 9))
+    nx, ny = _grid(W, H)
+    pal = _palette(spec.get("palette", "mono"), t)
+    rise = float(spec.get("rise", 1.6))
+    density = float(spec.get("density", 2.0))
+
+    texA = make_fbm_tex(seed, 5, size=512)
+    texB = make_fbm_tex(seed + 31, 5, size=512)
+
+    # 烟的源头在底部中间
+    srcx = 0.5 + 0.06 * math.sin(t * TAU)
+    # 随高度增加的水平摆动（剪切），让烟柱弯曲
+    shear = (1 - ny) ** 1.4 * rise * 0.55
+    sway = np.sin((1 - ny) * 5.0 + t * TAU * 0.8) * sheer_amp(spec) if False else np.sin((1 - ny) * 4.5 + t * TAU * 0.7) * 0.12
+
+    sx = nx + shear + sway
+    sy = ny * (1.0 + 0.15) - t * rise * 0.22
+    d = sample_tex(texA, sx * 1.5, sy * 1.5)
+    d2 = sample_tex(texB, sx * 3.4 - 0.3, sy * 3.4 + 0.2)
+    dens = d * 0.66 + d2 * 0.34
+
+    # 越靠上越稀
+    falloff = np.clip(1.0 - ny * 0.95, 0.05, 1.0) ** 0.9
+    # 横向从源头扩散
+    spread = np.exp(-((nx - srcx) ** 2) / (0.06 + (1 - ny) * 0.22))
+    a = np.clip((dens - 0.30) * density * 5.0, 0, 1) * falloff * spread
+    a = np.clip(a * 1.35, 0, 1)
+
+    # 光照：从左上方打，用偏移采样估算遮蔽
+    ds = sample_tex(texA, sx * 1.5 - 0.05, sy * 1.5 - 0.05)
+    shade = np.clip(1.0 - (ds - d) * 4.5, 0.35, 1.25)
+
+    dark = pal[0] * 0.9 + np.array([0.10, 0.10, 0.12], np.float32) * 0.6
+    lite = pal[3] * 0.72 + np.array([1.0, 1.0, 1.0], np.float32) * 0.30
+    col = dark * (1 - shade[..., None] * 0.75) + lite * shade[..., None] * 0.85
+
+    out = pal[0] * (0.20 + 0.30 * (1 - ny))[..., None] + col * a[..., None] * 1.25
+    out = 1.0 - np.exp(-np.clip(out, 0, None) * 1.35)
+    return (np.clip(out, 0, 1) * 255).astype(np.uint8)
+
+
+def sheer_amp(spec):
+    return 1.0
+
+
+def g_fire(spec, t):
+    """火焰：温度场向上湍流扩散 + 黑体辐射上色。
+
+    颜色不是「随便配的红黄渐变」，而是温度映射——底部热到发白、
+    中段橙黄、顶部暗红，这正是黑体辐射的规律。
+    """
+    W, H = spec["w"], spec["h"]
+    seed = int(spec.get("seed", 4))
+    nx, ny = _grid(W, H)
+    heat = float(spec.get("heat", 1.25))
+    turb = float(spec.get("turbulence", 1.4))
+
+    texA = make_fbm_tex(seed, 5, size=512)
+    texB = make_fbm_tex(seed + 71, 4, size=512)
+
+    # 底部热源：越靠下温度越高
+    base = np.clip(1.0 - ny * 1.05, 0, 1) ** 1.15
+
+    # 湍流：向上推进 + 水平扭曲
+    fx = nx * 2.2 + 0.18 * np.sin(ny * 7.0 - t * TAU)
+    fy = ny * 2.0 + t * 2.2
+    n1 = sample_tex(texA, fx, fy)
+    n2 = sample_tex(texB, fx * 2.3 + 0.4, fy * 2.3)
+    noise = (n1 * 0.6 + n2 * 0.4)
+
+    temp = base * (0.55 + noise * 1.25 * turb) * heat
+    # 火焰边缘被拉成丝状
+    temp = np.clip(temp, 0, 1.35)
+    temp = np.power(temp, 0.85)
+
+    rgb = _blackbody(np.clip(temp, 0, 1))
+    # 高温处加白芯
+    core = np.clip((temp - 0.82) * 3.2, 0, 1)
+    rgb = np.clip(rgb + core[..., None] * 0.9, 0, 1)
+
+    # 背景：暗色的烟与余烬
+    bg = np.array([0.04, 0.015, 0.01], np.float32)[None, None, :]
+    bg = bg + _blackbody(np.clip((1 - ny) * 0.10, 0, 1)) * 0.6
+    out = bg * 0.55 + rgb * np.clip(temp * 1.25, 0, 1)[..., None]
+    out = 1.0 - np.exp(-np.clip(out, 0, None) * 1.25)
+    return (np.clip(out, 0, 1) * 255).astype(np.uint8)
+
+
+def g_aurora(spec, t):
+    """极光：若干条竖直光带，用三维正弦曲面投影到画布。
+
+    单画竖向渐变会像窗帘。极光的形态来自「光幕在视线里被压缩」，
+    所以这里对每条带用 sin 做水平摆动，边缘用高斯衰减，再叠加底部绿色辉光。
+    """
+    W, H = spec["w"], spec["h"]
+    seed = int(spec.get("seed", 5))
+    nx, ny = _grid(W, H)
+    pal = _palette(spec.get("palette", "aurora"), t)
+    bands = int(spec.get("bands", 5))
+    rng = np.random.default_rng(seed)
+
+    # 纹理只烘一次。原来在 bands 循环里按 seed+b*17 各建一份，
+    # 5 条带就是 5 张 512² 纹理，首帧 9 秒。
+    streak_tex = make_fbm_tex(seed + 7, 4, size=512)
+
+    img = np.zeros((H, W, 3), dtype=np.float32)
+    # 夜空 + 星点
+    img += (pal[0] * 0.55)[None, None, :] * (0.35 + 0.85 * (1 - ny))[..., None]
+    ns = int(spec.get("stars", 420))
+    sx = rng.integers(0, W, ns); sy = rng.integers(0, H, ns)
+    br = rng.uniform(0.2, 0.9, ns) ** 2
+    for i in range(ns):
+        if sy[i] < H * 0.75:
+            img[sy[i], sx[i], :] += br[i] * 0.8
+
+    for b in range(bands):
+        x0 = rng.uniform(-0.15, 1.15)
+        amp = rng.uniform(0.04, 0.16)
+        freq = rng.uniform(1.1, 3.2)
+        phase = rng.uniform(0, TAU)
+        width = rng.uniform(0.03, 0.10)
+        # 光幕：中心线随高度摆动
+        centre = x0 + amp * np.sin(ny * freq * math.pi + phase + t * TAU * 0.35)
+        d = np.abs(nx - centre)
+        band = np.exp(-(d ** 2) / (2 * width ** 2))
+        # 高度上淡出 + 底边更亮
+        vert = np.clip(1.0 - ny * 0.85, 0, 1) ** 1.5
+        # 竖向细丝
+        streak = 0.6 + 0.6 * sample_tex(streak_tex, nx * 9.0, ny * 0.8 + t * 0.2)
+        col = pal[1 + (b % max(1, len(pal) - 1))]
+        img += (band * vert * streak)[..., None] * col * 0.95
+
+    # 地平线辉光
+    hz = np.exp(-((ny - 0.92) ** 2) / 0.0035)
+    img += hz[..., None] * pal[2] * 0.55
+
+    img = 1.0 - np.exp(-np.clip(img, 0, None) * 1.15)
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def g_waves(spec, t):
+    """水面：多方向正弦波叠加的高度场 + 法线反射 + 菲涅尔。
+
+    波形要「多方向」才不假：单一方向的 sin 会变成规则条纹。
+    这里叠 5 组不同波长与方向的波，再加一层噪声细浪。
+    """
+    W, H = spec["w"], spec["h"]
+    seed = int(spec.get("seed", 6))
+    nx, ny = _grid(W, H)
+    pal = _palette(spec.get("palette", "ocean"), t)
+    calm = float(spec.get("calm", 1.0))
+
+    h = np.zeros((H, W), dtype=np.float32)
+    # 波长决定「像水还是像斑」。频率低到只有 5~13 个周期时，
+    # 波纹被放大成一块块的色斑（实测就是这样）；提到 20~45 个周期才是水面。
+    dirs = [(1.0, 0.35, 26.0), (-0.7, 0.9, 19.0), (0.4, -0.9, 34.0), (-1.0, -0.3, 15.0), (0.8, 0.7, 45.0)]
+    for k, (dx, dy, f) in enumerate(dirs):
+        ph = k * 1.7 + t * TAU * (0.5 + k * 0.12)
+        h += np.sin((nx * dx + ny * dy) * f * math.pi + ph) / (k + 1.6)
+    h += sample_tex(make_fbm_tex(seed, 5, size=512), nx * 7.5, ny * 7.5) * 0.02
+    h *= calm
+
+    gy, gx = np.gradient(h)
+    # 梯度必须放大到 40 倍量级：波高 h 只有 1 左右、波长几十像素，
+    # 逐像素梯度约 0.01，乘 2.6 之后法线仍是竖直的，
+    # 菲涅尔项恒为 0，整幅只剩水色（实测就是一片纯深蓝）。
+    wave_amp = float(spec.get("waveAmp", 20.0))
+    nxs = np.clip(-gx * wave_amp, -1, 1)
+    nys = np.clip(-gy * wave_amp, -1, 1)
+    Rz = np.sqrt(np.clip(1 - nxs ** 2 - nys ** 2, 0.02, 1))
+
+    # 反射天空：上方亮、下方深
+    sky = pal[2] * 0.65 + np.array([0.75, 0.86, 1.0], np.float32) * 0.35
+    refl = sky[None, None, :] * (0.35 + 0.65 * np.clip(nys * 1.6 + 0.55, 0, 1))[..., None]
+
+    # 水体本色 + 菲涅尔
+    water = pal[1] * 0.55 + pal[0] * 0.35
+    fres = np.power(np.clip(1 - Rz, 0, 1), 2.0)
+    img = water * (1 - fres[..., None] * 0.9) + refl * (fres[..., None] * 0.95)
+
+    # 高光点：法线朝光源的位置出星芒
+    lx, ly = -0.45, -0.62
+    dot = np.clip(nxs * lx + nys * ly, 0, 1)
+    sp = np.power(dot, 90.0) * 2.2
+    img += sp[..., None] * np.array([1.0, 1.0, 1.0], np.float32)
+
+    img = 1.0 - np.exp(-np.clip(img, 0, None) * 1.2)
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def g_bloom(spec, t):
+    """泛光（Bloom）滤镜：亮部溢出到周围，夜景/霓虹必备。
+
+    用「逐级降采样再放大相加」代替大半径高斯——既能做大范围扩散，
+    又不用在原生分辨率上跑大核卷积（手机上会卡死）。
+    """
+    from PIL import Image, ImageFilter
+    W, H = spec["w"], spec["h"]
+    arr = _base_image(spec, t).astype(np.float32) / 255.0
+    strength = float(spec.get("strength", 0.85))
+    thr = float(spec.get("threshold", 0.62))
+    levels = int(spec.get("levels", 4))
+
+    lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    bright = np.clip(lum - thr, 0, None)
+    bright = bright / (bright.max() + 1e-6)
+    src = arr * bright[..., None]
+
+    acc = np.zeros_like(arr)
+    cur = src
+    for lv in range(levels):
+        im = Image.fromarray((np.clip(cur, 0, 1) * 255).astype(np.uint8))
+        sw, sh = max(8, W >> (lv + 1)), max(8, H >> (lv + 1))
+        small = im.resize((sw, sh), Image.BILINEAR).filter(ImageFilter.GaussianBlur(1.6))
+        up = small.resize((W, H), Image.BILINEAR)
+        acc += np.array(up, dtype=np.float32) / 255.0 * (1.0 / (lv + 1))
+
+    out = arr + acc * strength
+    out = 1.0 - np.exp(-np.clip(out, 0, None) * 1.05)
+    return (np.clip(out, 0, 1) * 255).astype(np.uint8)
+
+
 GENERATORS = {
     "plasma": g_plasma, "fractal": g_fractal, "meshgrad": g_meshgrad,
     "nebula": g_nebula, "flow": g_flow, "interference": g_interference,
@@ -2277,6 +2519,8 @@ GENERATORS = {
     "liquidglass": g_liquidglass, "chrome": g_chrome,
     "volumetric": g_volumetric, "fluid": g_fluid,
     "caustics": g_caustics, "glasscaustic": g_glasscaustic,
+    "smoke": g_smoke, "fire": g_fire, "aurora": g_aurora,
+    "waves": g_waves, "bloom": g_bloom,
 }
 
 
