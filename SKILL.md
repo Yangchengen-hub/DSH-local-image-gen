@@ -43,7 +43,7 @@ echo '{"gen":"plasma","palette":"aurora","w":480,"h":480,"fps":24,"duration":5}'
 python3 vidtool.py v.json -o x.mp4      # 加 --preview 12 先试渲
 ```
 
-**23 个生成器**
+**29 个生成器**
 
 自然类：`plasma`（域扭曲极光）、`nebula`（星云）、`bokeh`（散景光斑）、`liquid`（流体+高光）、`marble`（大理石）、`ink`（水墨+飞白）、`terrain`（2.5D 地形）、`topo`（等高线）
 
@@ -53,7 +53,9 @@ python3 vidtool.py v.json -o x.mp4      # 加 --preview 12 先试渲
 
 现代技法类：`sdf`（3D 光线求交+软阴影）、`reaction`（Gray-Scott 图灵斑图）、`metaball`（元球融合）、`truchet`（Truchet 瓷砖）、`ascii`（字符画，底层可选任意生成器）、`lsystem`（L-system 植物，5 种预设）
 
-`ascii` 是滤镜：`{"gen":"ascii","base":"nebula","cols":44}`
+风格化类：`isovoxel`（等距体素）、`kuwahara`（油画笔触）、`dither`（抖动）、`glitch`（故障）、`nbody`（粒子）、`blueprint`（蓝图）
+
+**滤镜型**：`ascii` / `kuwahara` / `dither` / `glitch` 都支持 `base` 字段套在任意生成器上，例如 `{"gen":"dither","base":"nebula"}`。
 
 **调色板** `palette`：`aurora` `ember` `ocean` `violet` `mono` `sakura`。
 
@@ -66,14 +68,17 @@ python3 vidtool.py v.json -o x.mp4      # 加 --preview 12 先试渲
 | halftone / topo | 58–95ms | 最快 |
 | lsystem / grid / terrain / tunnel | 100–130ms | 快 |
 | truchet | 140ms | |
-| plasma / meshgrad / interference / ink / nebula | 165–180ms | 首帧烘纹理 0.6–1.7s |
+| plasma / ink / nebula / meshgrad / interference | 165–180ms | 首帧烘纹理 0.6–1.7s |
+| isovoxel / glitch | 310–330ms | |
 | marble / bokeh / circuit | 240–280ms | |
+| blueprint / nbody | 470–510ms | |
 | voronoi / liquid | 390–460ms | |
 | fractal | 570ms | 逐轮迭代 |
-| ascii | 684ms | 取决于底层生成器 |
+| ascii | 684ms | 取决于底层 |
 | sdf / metaball | 875ms | 3D 求交 / 场梯度 |
 | flow | 935ms | 向量化积分 |
-| reaction | 7.9s | 模拟 1100 步，别用于长视频 |
+| dither / kuwahara | 1.2–1.4s | 含底层生成器 |
+| reaction | 7.9s | 模拟类，别用于长视频 |
 
 **视频换算**：120 帧约 25-45 秒。默认 480×480@24fps。
 

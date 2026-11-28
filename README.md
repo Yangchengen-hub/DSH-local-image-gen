@@ -77,8 +77,8 @@
 **7. 6 套调色板 + 自定义色**
 `aurora` `ember` `ocean` `violet` `mono` `sakura`，也可以直接传 RGB 数组精确调色。
 
-**8. 二十三个生成器，四个方向**
-自然类（极光/星云/散景/流体/大理石/水墨/地形/等高线）、几何类（分形/细胞/隧道/干涉/半调/网格渐变）、结构类（赛博网格/电路板/流场）、现代技法类（3D 光线求交/反应扩散/元球/Truchet/ASCII/L-system），覆盖壁纸、科技底图、印刷风、程序化艺术几大类。
+**8. 二十九个生成器，五个方向**
+自然类（极光/星云/散景/流体/大理石/水墨/地形/等高线）、几何类（分形/细胞/隧道/干涉/半调/网格渐变）、结构类（赛博网格/电路板/流场）、现代技法类（3D 光线求交/反应扩散/元球/Truchet/ASCII/L-system）、风格化类（等距体素/油画笔触/抖动/故障/粒子/蓝图）。三种是滤镜，可套在任意生成器上。
 
 **9. 不占 token**
 生成过程完全本地，不产生任何模型调用。只有把成图读回来核对时才会产生少量视觉 token。
@@ -134,7 +134,17 @@ Gray-Scott 要上千步才长满整幅，直接 480² 上跑要 30 秒以上。�
 
 逐字符调 `ImageDraw.text`，4000 个字符要 15 秒。改成先把字符集每个字符预渲染成位图，再按亮度用 numpy 高级索引一次性拼贴——同样输出只要 **684 ms**。
 
-### 亮点九：数据驱动的排版引擎
+### 亮点九：Kuwahara 用积分图，不切窗口
+
+油画笔触要对每个像素的四个象限分别求均值与方差。直接切 `(H,W,2r+1,2r+1)` 的窗口视图，480² 半径 4 就要 **74 MB**，手机上很容易被系统杀掉。
+
+改用**积分图**（summed-area table）算窗口统计，内存只多两份 `H×W` 累加数组，耗时与窗口大小无关。
+
+### 亮点十：等距体素必须先算投影范围
+
+等距投影下横向跨度是 `(i-j) ∈ [-n, n]`、纵向是 `(i+j) ∈ [0, 2n]`。固定缩放会导致 22×22 的网格只露出左下角（第一版就是这个结果）。正确做法是按网格规模反算 `cw = W·0.9/(2n)`，剩余高度才留给体素层数。
+
+### 亮点十一：数据驱动的排版引擎
 
 结构图不是「画」出来的，是**算**出来的：
 
@@ -148,7 +158,7 @@ Gray-Scott 要上千步才长满整幅，直接 480² 上跑要 30 秒以上。�
 
 ## 效果画廊
 
-二十三个生成器，同一套参数出图，全部本地计算。完整大图见 [`gallery/`](gallery/)。
+二十九个生成器，同一套参数出图，全部本地计算。完整大图见 [`gallery/`](gallery/)。
 
 ![全部生成器总览](gallery/_all.png)
 
@@ -281,7 +291,7 @@ python3 vidtool.py spec.json -o out.gif         # 输出 GIF
 | `loop` | 首尾相接（可无缝循环） | true |
 | `crf` | 画质（越小越好，18–28） | 20 |
 
-#### 二十三个生成器
+#### 二十九个生成器
 
 **自然类**
 
@@ -325,6 +335,20 @@ python3 vidtool.py spec.json -o out.gif         # 输出 GIF
 | `truchet` | Truchet 瓷砖连续曲线 | `cols` `thickness` `grid` |
 | `ascii` | ASCII 字符画（底层可选任意生成器） | `base` `cols` `chars` |
 | `lsystem` | L-system 植物（五种预设） | `preset` `iters` `angle` `shrink` `taper` |
+
+**风格化 / 程序化类**
+
+| 名称 | 效果 | 关键参数 |
+|---|---|---|
+| `isovoxel` | 等距体素阵列（高度场堆立方体） | `grid` `height` `zoom` `pow` |
+| `kuwahara` | Kuwahara 油画笔触（滤镜） | `base` `radius` `contrast` |
+| `dither` | Bayer 有序抖动（1-bit / 多级） | `base` `matrix` `levels` |
+| `glitch` | 故障艺术（块位移+通道分离+扫描线） | `base` `intensity` `scan` |
+| `nbody` | N-body 引力粒子轨迹 | `particles` `steps` `gravity` |
+| `blueprint` | 工程蓝图（网格+几何+标题栏） | `grid` `parts` `bg` |
+
+> `kuwahara` / `dither` / `glitch` 是**滤镜**：用 `base` 指定底层生成器，例如
+> `{"gen":"dither","base":"nebula","matrix":8,"levels":2}`。
 
 #### 调色板
 
@@ -417,6 +441,12 @@ i0 = np.floor(gx).astype(np.int64) % grid_n
 | `sdf` | 875 ms | — |
 | `metaball` | 875 ms | — |
 | `reaction` | 7925 ms | 模拟 1100 步（内部 192² 再放大） |
+| `isovoxel` | 314 ms | 逐体素多边形绘制 |
+| `dither` | 1248 ms | 含底层生成器 |
+| `glitch` | 332 ms | |
+| `kuwahara` | 1396 ms | 积分图窗口统计 |
+| `nbody` | 514 ms | O(n²) 引力，220 粒子 |
+| `blueprint` | 474 ms | |
 
 **换算**：120 帧（5 秒 @24fps）视频，约 25–45 秒渲完。
 

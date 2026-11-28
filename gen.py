@@ -1187,6 +1187,354 @@ def g_lsystem(spec, t):
     return np.array(img, dtype=np.uint8)
 
 
+
+
+# ══════════════════ 第四批：风格化与程序化 ══════════════════
+
+def _base_image(spec, t, w=None, h=None):
+    """按 spec 的 base 字段渲染一张底层图，供风格化生成器使用。"""
+    bs = {"gen": spec.get("base", "plasma"), "w": w or spec["w"], "h": h or spec["h"]}
+    for k in ("palette", "seed", "scale", "warp", "gamma"):
+        if k in spec:
+            bs[k] = spec[k]
+    return gen_render_inner(bs, t)
+
+
+def g_isovoxel(spec, t):
+    """等距体素：高度场堆成立方体阵列，按深度排序绘制。
+
+    这是现代建筑/数据可视化的常见风格。难点在正确的绘制顺序——
+    等距投影下 (i+j) 小的格子在前方，必须按 (i+j) 递增画，
+    否则后画的会盖住本该在前面的体素。
+    """
+    from PIL import Image, ImageDraw
+    W, H = spec["w"], spec["h"]
+    n = int(spec.get("grid", 22))
+    seed = int(spec.get("seed", 5))
+    pal = _palette(spec.get("palette", "violet"), t)
+    hmax = float(spec.get("height", 7.0))
+
+    # 高度场
+    tex = make_fbm_tex(seed, 5, size=512)
+    ii, jj = np.meshgrid(np.arange(n), np.arange(n))
+    hh = sample_tex(tex, ii / n * 1.3 + t * 0.05, jj / n * 1.3)
+    hh = (hh - hh.min()) / (hh.max() - hh.min() + 1e-9)
+    hh = hh ** float(spec.get("pow", 1.5))
+    levels = np.maximum(1, np.round(hh * hmax)).astype(int)
+
+    img = Image.new("RGB", (W, H), tuple(int(c * 255) for c in pal[0]))
+    d = ImageDraw.Draw(img, "RGBA")
+
+    # 等距投影尺寸：必须按网格规模反算，否则体素会超出画布
+    # （实测固定 zoom=1.5 时，22×22 的网格只有左下角露出来）。
+    # 等距投影下横向跨度 = (i-j) ∈ [-n, n] → 宽 2n·cw，
+    # 纵向跨度 = (i+j) ∈ [0, 2n] → 高 n·cw，剩余空间才留给高度。
+    zoom = float(spec.get("zoom", 1.0))
+    cw = (W * 0.90 / (2.0 * n)) * zoom
+    ch = cw * 0.5
+    used_h = n * cw
+    zz = max(1.0, (H * 0.86 - used_h) / max(1.0, hmax)) * zoom
+    cxp = W / 2
+    cyp = (H * 0.86 - used_h) / 2 + used_h * 0.5 - H * 0.02
+
+    def proj(i, j, k):
+        return (cxp + (i - j) * cw, cyp + (i + j) * ch - k * zz)
+
+    def shade(col, f):
+        return (max(0, min(255, int(col[0] * 255 * f))),
+                max(0, min(255, int(col[1] * 255 * f))),
+                max(0, min(255, int(col[2] * 255 * f))))
+
+    # 按 (i+j) 从远到近绘制
+    for i in range(n):
+        for j in range(n):
+            k = levels[i, j]
+            base = pal[1 + int((i + j) / (2 * n) * (len(pal) - 2))] * 1.15
+            # 侧面
+            top = proj(i, j, k)
+            for kk in range(k):
+                p0 = proj(i, j, kk)
+                p1 = proj(i + 1, j, kk)
+                p2 = proj(i + 1, j, kk + 1)
+                p3 = proj(i, j, kk + 1)
+                d.polygon([p0, p1, p2, p3], fill=shade(base, 0.62), outline=None)
+                q0 = proj(i, j, kk)
+                q1 = proj(i, j + 1, kk)
+                q2 = proj(i, j + 1, kk + 1)
+                q3 = proj(i, j, kk + 1)
+                d.polygon([q0, q1, q2, q3], fill=shade(base, 0.40), outline=None)
+            # 顶面
+            t0 = proj(i, j, k)
+            t1 = proj(i + 1, j, k)
+            t2 = proj(i + 1, j + 1, k)
+            t3 = proj(i, j + 1, k)
+            d.polygon([t0, t1, t2, t3], fill=shade(base, 1.0), outline=None)
+
+    return np.array(img, dtype=np.uint8)
+
+
+def g_dither(spec, t):
+    """抖动艺术：用 Bayer 有序抖动把画面压成有限色，1-bit 复古感。
+
+    这是印刷/复古计算机美学的核心技法，比直接量化好看得多——
+    抖动把量化误差变成规则网点，暗部层次仍然保留。
+    """
+    W, H = spec["w"], spec["h"]
+    arr = _base_image(spec, t).astype(np.float32) / 255.0
+    lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+
+    size = int(spec.get("matrix", 8))
+    bayer = {
+        2: [[0, 2], [3, 1]],
+        4: [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]],
+        8: [[0, 32, 8, 40, 2, 34, 10, 42],
+            [48, 16, 56, 24, 50, 18, 58, 26],
+            [12, 44, 4, 36, 14, 46, 6, 38],
+            [60, 28, 52, 20, 62, 30, 54, 22],
+            [3, 35, 11, 43, 1, 33, 9, 41],
+            [51, 19, 59, 27, 49, 17, 57, 25],
+            [15, 47, 7, 39, 13, 45, 5, 37],
+            [63, 31, 55, 23, 61, 29, 53, 21]],
+    }.get(size, None)
+    if bayer is None:
+        bayer = [[(i * 8 + j) for j in range(8)] for i in range(8)]
+        size = 8
+    M = np.array(bayer, dtype=np.float32) / (size * size)
+    tile = np.tile(M, (H // size + 1, W // size + 1))[:H, :W]
+
+    levels = int(spec.get("levels", 2))
+    v = lum + (tile - 0.5) / max(1, levels)
+    q = np.floor(v * levels) / max(1, levels - 1)
+    q = np.clip(q, 0, 1)
+
+    pal = _palette(spec.get("palette", "mono"), t)
+    if levels <= 2:
+        dark = pal[0] * 0.6 + np.array([0.06, 0.06, 0.07], dtype=np.float32) * 0.4
+        light = pal[3] * 0.2 + np.array([0.97, 0.96, 0.94], dtype=np.float32) * 0.8
+        img = dark * (1 - q[..., None]) + light * q[..., None]
+    else:
+        img = _ramp(q, pal)
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def g_glitch(spec, t):
+    """故障艺术：块位移 + RGB 通道分离 + 扫描线 + 噪点。
+
+    数据损坏美学（datamosh）。关键是要「局部损坏」而不是整张乱掉——
+    按行随机挑选区段做横移，再叠加通道错位，才有真实的信号故障感。
+    """
+    W, H = spec["w"], spec["h"]
+    arr = _base_image(spec, t).astype(np.float32) / 255.0
+    rng = np.random.default_rng(int(spec.get("seed", 7)))
+    intensity = float(spec.get("intensity", 1.0))
+
+    out = arr.copy()
+    # ① 横向条带位移
+    nsl = int(28 * intensity)
+    for _ in range(nsl):
+        y0 = int(rng.integers(0, H))
+        bh = int(rng.integers(2, max(3, H // 14)))
+        shift = int(rng.normal(0, W * 0.06) * intensity)
+        y1 = min(H, y0 + bh)
+        out[y0:y1] = np.roll(out[y0:y1], shift, axis=1)
+
+    # ② RGB 通道分离
+    sep = int(round(3 * intensity))
+    if sep > 0:
+        out[:, :, 0] = np.roll(out[:, :, 0], sep, axis=1)
+        out[:, :, 2] = np.roll(out[:, :, 2], -sep, axis=1)
+
+    # ③ 扫描线
+    lines = float(spec.get("scan", 0.85))
+    out[::2] *= lines
+
+    # ④ 噪点与色块
+    noise = rng.normal(0, 0.045 * intensity, (H, W, 1))
+    out = out + noise
+    nblk = int(10 * intensity)
+    for _ in range(nblk):
+        bx, by = int(rng.integers(0, W)), int(rng.integers(0, H))
+        bw, bh = int(rng.integers(4, W // 8 + 5)), int(rng.integers(2, H // 22 + 3))
+        col = rng.uniform(0.4, 1.0, 3).astype(np.float32)
+        out[by:by + bh, bx:bx + bw] = col
+
+    return (np.clip(out, 0, 1) * 255).astype(np.uint8)
+
+
+
+
+def _box_mean_var(img, r):
+    """用积分图算半径 r 的窗口均值与方差，复杂度与窗口大小无关。
+
+    直接 slice 出 (H,W,2r+1,2r+1) 的窗口视图，480² + r=4 就要 74 MB，
+    手机上很容易被系统杀掉；积分图只多两份 H×W 的累加数组。
+    """
+    pad = np.pad(img, r + 1, mode="reflect")
+    c = pad.cumsum(0).cumsum(1)
+    c2 = (pad * pad).cumsum(0).cumsum(1)
+
+    def area(A):
+        return (A[r * 2 + 1:, r * 2 + 1:] - A[:-(r * 2 + 1), r * 2 + 1:]
+                - A[r * 2 + 1:, :-(r * 2 + 1)] + A[:-(r * 2 + 1), :-(r * 2 + 1)])
+
+    n = (2 * r + 1) ** 2
+    m = area(c) / n
+    m2 = area(c2) / n
+    v = np.maximum(m2 - m * m, 0)
+    return m[:img.shape[0], :img.shape[1]], v[:img.shape[0], :img.shape[1]]
+
+
+def g_kuwahara(spec, t):
+    """Kuwahara 笔触：对四象限分别求均值与方差，取方差最小的那个均值。
+
+    这是非真实感渲染（NPR）里最经典的油画滤镜：平坦区域被抹平、
+    边缘被保留，看起来像一坨一坨的笔触。为了速度用积分图算窗口统计。
+    """
+    W, H = spec["w"], spec["h"]
+    arr = _base_image(spec, t).astype(np.float32) / 255.0
+    r = max(1, int(spec.get("radius", 3)))
+
+    lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    best_v = np.full((H, W), 1e9, dtype=np.float32)
+    out = np.zeros((H, W, 3), dtype=np.float32)
+
+    sh_d, sh_r = (2 * r + 1), (2 * r + 1)
+    for dy, dx in ((0, 0), (0, sh_r), (sh_d, 0), (sh_d, sh_r)):
+        sub = np.roll(np.roll(lum, -dy, axis=0), -dx, axis=1)
+        m, v = _box_mean_var(sub, r)
+        take = v < best_v
+        best_v = np.where(take, v, best_v)
+        for ch in range(3):
+            subc = np.roll(np.roll(arr[:, :, ch], -dy, axis=0), -dx, axis=1)
+            mc, _ = _box_mean_var(subc, r)
+            out[:, :, ch] = np.where(take, mc, out[:, :, ch])
+
+    # 笔触感：轻微提高对比，边缘略锐
+    out = np.clip((out - 0.5) * float(spec.get("contrast", 1.12)) + 0.5, 0, 1)
+    return (out * 255).astype(np.uint8)
+
+
+def g_nbody(spec, t):
+    """N-body 引力粒子：粒子互相吸引，留下的轨迹像星云漩涡。
+
+    用 numpy 一次性算所有粒子对的引力（O(n²) 但向量化），
+    n 控制在 300 以内就能在手机上跑得动。
+    """
+    from PIL import Image, ImageDraw
+    W, H = spec["w"], spec["h"]
+    n = int(spec.get("particles", 220))
+    steps = int(spec.get("steps", 90))
+    seed = int(spec.get("seed", 9))
+    g = float(spec.get("gravity", 0.004))
+    rng = np.random.default_rng(seed)
+    pal = _palette(spec.get("palette", "violet"), t)
+
+    # 初始位置：一个圆盘，带轻微旋转
+    ang = rng.uniform(0, TAU, n).astype(np.float32)
+    rad = (np.sqrt(rng.uniform(0.02, 1.0, n)) * 0.42).astype(np.float32)
+    px = (0.5 + rad * np.cos(ang)).astype(np.float32)
+    py = (0.5 + rad * np.sin(ang) * 0.85).astype(np.float32)
+    # 切向初速，形成漩涡
+    vx = (-np.sin(ang) * rad * 1.4).astype(np.float32)
+    vy = (np.cos(ang) * rad * 1.4).astype(np.float32)
+
+    img = Image.new("RGB", (W, H), tuple(int(c * 255) for c in pal[0]))
+    d = ImageDraw.Draw(img, "RGBA")
+
+    for step in range(steps):
+        dx = px[None, :] - px[:, None]
+        dy = py[None, :] - py[:, None]
+        d2 = dx * dx + dy * dy + 1e-4
+        inv = g / d2
+        np.fill_diagonal(inv, 0.0)
+        ax = (inv * dx).sum(1) * 0.001
+        ay = (inv * dy).sum(1) * 0.001
+        vx += ax
+        vy += ay
+        vx *= 0.999
+        vy *= 0.999
+        npx = px + vx * 0.004
+        npy = py + vy * 0.004
+
+        if step % 2 == 0:
+            frac = step / max(1, steps - 1)
+            col = pal[1 + min(len(pal) - 2, int(frac * (len(pal) - 2)))]
+            a = int(40 + 120 * math.sin(frac * math.pi))
+            for i in range(n):
+                d.line([(px[i] * W, py[i] * H), (npx[i] * W, npy[i] * H)],
+                       fill=(int(col[0] * 255), int(col[1] * 255), int(col[2] * 255), a), width=1)
+        px, py = npx, npy
+
+    return np.array(img, dtype=np.uint8)
+
+
+def g_blueprint(spec, t):
+    """工程蓝图：深蓝底、白色细线与中心标记，像正式施工图纸。
+
+    结构感来自三级线条：细网格、粗主网格、几何主体（圆/框/标注）。
+    """
+    from PIL import Image, ImageDraw
+    W, H = spec["w"], spec["h"]
+    seed = int(spec.get("seed", 2))
+    rng = np.random.default_rng(seed)
+
+    base = np.array(spec.get("bg", [0.05, 0.16, 0.32]), dtype=np.float32)
+    img = Image.new("RGB", (W, H), tuple(int(c * 255) for c in base))
+    d = ImageDraw.Draw(img, "RGBA")
+    ink = tuple(int(c * 255) for c in (0.75, 0.88, 1.0))
+
+    step = W / float(spec.get("grid", 26))
+    # 细网格
+    x = 0.0
+    while x <= W:
+        d.line([(x, 0), (x, H)], fill=ink + (36,), width=1)
+        x += step / 5.0
+    y = 0.0
+    while y <= H:
+        d.line([(0, y), (W, y)], fill=ink + (36,), width=1)
+        y += step / 5.0
+    # 主网格
+    x = 0.0
+    while x <= W:
+        d.line([(x, 0), (x, H)], fill=ink + (95,), width=1)
+        x += step
+    y = 0.0
+    while y <= H:
+        d.line([(0, y), (W, y)], fill=ink + (95,), width=1)
+        y += step
+
+    # 主体几何：同心圆 + 十字中心线 + 角框
+    cx, cy = W * 0.5, H * 0.5
+    for i in range(3):
+        rr = (0.16 + 0.09 * i) * min(W, H)
+        d.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], outline=ink + (190,), width=2)
+    d.line([(cx - W * 0.34, cy), (cx + W * 0.34, cy)], fill=ink + (140,), width=1)
+    d.line([(cx, cy - H * 0.34), (cx, cy + H * 0.34)], fill=ink + (140,), width=1)
+
+    # 随机子结构：矩形与斜线，位置由 seed 决定
+    for _ in range(int(spec.get("parts", 7))):
+        bx = int(rng.uniform(W * 0.08, W * 0.82))
+        by = int(rng.uniform(H * 0.08, H * 0.82))
+        bw = int(rng.uniform(W * 0.06, W * 0.22))
+        bh = int(rng.uniform(H * 0.05, H * 0.18))
+        d.rectangle([bx, by, bx + bw, by + bh], outline=ink + (170,), width=2)
+        d.line([(bx, by), (bx + bw, by + bh)], fill=ink + (80,), width=1)
+
+    # 角部标题栏
+    bw, bh = int(W * 0.42), int(H * 0.13)
+    bx, by = W - bw - int(W * 0.03), H - bh - int(H * 0.03)
+    d.rectangle([bx, by, bx + bw, by + bh], outline=ink + (210,), width=2)
+    d.line([(bx, by + bh // 2), (bx + bw, by + bh // 2)], fill=ink + (150,), width=1)
+    d.line([(bx, by + bh // 4), (bx + bw, by + bh // 4)], fill=ink + (90,), width=1)
+
+    # 整体加轻微网格透视暗角
+    arr = np.array(img, dtype=np.float32) / 255.0
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    vig = 1.0 - 0.28 * (((xx / W - 0.5) ** 2 + (yy / H - 0.5) ** 2) ** 0.5) * 1.6
+    arr = np.clip(arr * np.clip(vig, 0.6, 1.0)[..., None], 0, 1)
+    return (arr * 255).astype(np.uint8)
+
+
 GENERATORS = {
     "plasma": g_plasma, "fractal": g_fractal, "meshgrad": g_meshgrad,
     "nebula": g_nebula, "flow": g_flow, "interference": g_interference,
@@ -1195,6 +1543,8 @@ GENERATORS = {
     "grid": g_grid, "circuit": g_circuit, "liquid": g_liquid, "halftone": g_halftone,
     "sdf": g_sdf, "reaction": g_reaction, "metaball": g_metaball,
     "truchet": g_truchet, "ascii": g_ascii, "lsystem": g_lsystem,
+    "isovoxel": g_isovoxel, "dither": g_dither, "glitch": g_glitch,
+    "kuwahara": g_kuwahara, "nbody": g_nbody, "blueprint": g_blueprint,
 }
 
 
