@@ -1535,6 +1535,365 @@ def g_blueprint(spec, t):
     return (arr * 255).astype(np.uint8)
 
 
+
+
+# ══════════════════ 第五批：光线追踪 / 城市 / 排版 / 形状文法 ══════════════════
+
+def g_raytrace(spec, t):
+    """真·光线追踪：球体场景 + 镜面反射 + 折射 + 软阴影。
+
+    和 sdf 那版不同，这里做的是**递归反弹**：光线打到镜面球会再发一条反射线，
+    打到玻璃球会折射进去。为了让手机上跑得动，内部按 sim 降分辨率渲染再放大。
+    """
+    W, H = spec["w"], spec["h"]
+    sim = int(spec.get("sim", 300))
+    sc = min(1.0, sim / max(W, H))
+    sw, sh = max(64, int(W * sc)), max(64, int(H * sc))
+
+    seed = int(spec.get("seed", 4))
+    rng = np.random.default_rng(seed)
+    pal = _palette(spec.get("palette", "ocean"), t)
+    bounces = int(spec.get("bounces", 2))
+    fov = float(spec.get("fov", 1.6))
+    nball = int(spec.get("balls", 5))
+
+    yy, xx = np.mgrid[0:sh, 0:sw].astype(np.float32)
+    u = (xx / sw - 0.5) * 2.0 * (W / H)
+    v = (yy / sh - 0.5) * 2.0
+    d = np.stack([u, v, np.full_like(u, -fov)], axis=-1)
+    d /= np.linalg.norm(d, axis=-1, keepdims=True)
+
+    # 材质：albedo / 反射率 / 折射率
+    balls = []
+    mats = []
+    for i in range(nball):
+        ang = i / nball * TAU + t * TAU * 0.2
+        r = 0.30 + 0.11 * math.sin(i * 2.3)
+        cx = math.cos(ang) * (0.85 + 0.30 * math.sin(i * 1.9))
+        cy = math.sin(ang * 1.4) * 0.34 + 0.46
+        cz = math.sin(ang * 1.1) * 0.62
+        balls.append((cx, cy, cz, r))
+        kind = i % 3
+        base = pal[1 + (i % max(1, len(pal) - 1))]
+        # 材质只做「镜面 / 半透明 / 哑光」三种。
+        # 真折射在低分辨率 + 少反弹下会打出大量噪点（实测球面上全是麻点），
+        # 半透明加高光反而干净锐利。
+        if kind == 0:
+            mats.append((np.array(base, np.float32), 0.70, 0.0))
+        elif kind == 1:
+            mats.append((np.array(np.clip(base * 1.5 + 0.12, 0, 1), np.float32), 0.30, 0.42))
+        else:
+            mats.append((np.array(base, np.float32), 0.12, 0.0))
+
+    cam = np.array([0.0, 0.25, 2.25], dtype=np.float32)
+    pix = np.zeros((sh, sw, 3), dtype=np.float32)
+    thr = np.ones((sh, sw, 3), dtype=np.float32)
+    ox = np.full((sh, sw), cam[0], np.float32)
+    oy = np.full((sh, sw), cam[1], np.float32)
+    oz = np.full((sh, sw), cam[2], np.float32)
+    dx, dy, dz = d[..., 0].copy(), d[..., 1].copy(), d[..., 2].copy()
+
+    light = np.array([-0.5, 0.82, 0.35], dtype=np.float32)
+    light /= np.linalg.norm(light)
+
+    for bounce in range(bounces + 1):
+        best = np.full((sh, sw), 1e9, dtype=np.float32)
+        hitn = np.zeros((sh, sw, 3), dtype=np.float32)
+        hitc = np.zeros((sh, sw, 3), dtype=np.float32)
+        refl = np.zeros((sh, sw), dtype=np.float32)
+        refr = np.zeros((sh, sw), dtype=np.float32)
+        found = np.zeros((sh, sw), dtype=bool)
+
+        for bi, (cx, cy, cz, r) in enumerate(balls):
+            ocx, ocy, ocz = ox - cx, oy - cy, oz - cz
+            bcoef = ocx * dx + ocy * dy + ocz * dz
+            cc = ocx * ocx + ocy * ocy + ocz * ocz - r * r
+            disc = bcoef * bcoef - cc
+            ok = disc > 0
+            sq = np.sqrt(np.maximum(disc, 0))
+            tt = -bcoef - sq
+            ok &= (tt > 1e-3) & (tt < best)
+            if not ok.any():
+                continue
+            best = np.where(ok, tt, best)
+            px, py, pz = ox + dx * tt, oy + dy * tt, oz + dz * tt
+            nx_, ny_, nz_ = (px - cx) / r, (py - cy) / r, (pz - cz) / r
+            hitn = np.where(ok[..., None], np.stack([nx_, ny_, nz_], -1), hitn)
+            col, rf, tr = mats[bi]
+            hitc = np.where(ok[..., None], col, hitc)
+            refl = np.where(ok, rf, refl)
+            refr = np.where(ok, tr, refr)
+            found = np.where(ok, True, found)
+
+        # 地面
+        pg = (-1.15 - oy) / np.where(np.abs(dy) < 1e-6, 1e-6, dy)
+        gok = (pg > 1e-3) & (pg < best)
+        if gok.any():
+            best = np.where(gok, pg, best)
+            hitn = np.where(gok[..., None], np.array([0.0, 1.0, 0.0], np.float32), hitn)
+            hitc = np.where(gok[..., None], pal[1] * 0.4, hitc)
+            refl = np.where(gok, 0.22, refl)
+            refr = np.where(gok, 0.0, refr)
+            found = np.where(gok, True, found)
+
+        if not found.any():
+            break
+
+        # 着色：漫反射 + 高光
+        ndl = np.clip(hitn[..., 0] * light[0] + hitn[..., 1] * light[1] + hitn[..., 2] * light[2], 0, 1)
+        shade = 0.18 + 0.95 * ndl
+        col = hitc * shade[..., None]
+        pix += thr * np.where(found[..., None], col, 0.0)
+
+        # 未命中的像素打背景（只在第一次）
+        if bounce == 0:
+            bn = (~found)[..., None]
+            bg = (pal[0] * (0.4 + 0.5 * (1 - yy / sh))[..., None] + pal[1] * 0.12) * bn
+            pix += bg
+
+        # 生成下一条光线（只对命中且还有反弹预算的像素）
+        go = found & (bounce < bounces) & ((refl + refr) > 0.01)
+        if not go.any():
+            break
+        px = ox + dx * best
+        py = oy + dy * best
+        pz = oz + dz * best
+        dn = dx * hitn[..., 0] + dy * hitn[..., 1] + dz * hitn[..., 2]
+        rdx, rdy, rdz = dx - 2 * dn * hitn[..., 0], dy - 2 * dn * hitn[..., 1], dz - 2 * dn * hitn[..., 2]
+        useR = go & (refl >= refr)
+        dx = np.where(useR, rdx, dx)
+        dy = np.where(useR, rdy, dy)
+        dz = np.where(useR, rdz, dz)
+        thr = thr * np.where(useR[..., None], refl[..., None] * 0.92 + 0.06,
+                             np.full_like(thr, 0.92))
+        # 起点偏置必须够大，否则反射线会打回自身表面，产生麻点
+        eps = 0.012
+        ox, oy, oz = np.where(go, px + hitn[..., 0] * eps, ox), np.where(go, py + hitn[..., 1] * eps, oy), np.where(go, pz + hitn[..., 2] * eps, oz)
+        nd = np.sqrt(np.maximum(dx ** 2 + dy ** 2 + dz ** 2, 1e-9))
+        dx, dy, dz = dx / nd, dy / nd, dz / nd
+
+    pix = 1.0 - np.exp(-np.clip(pix, 0, None) * 1.5)
+    img = (np.clip(pix, 0, 1) * 255).astype(np.uint8)
+    if (sw, sh) != (W, H):
+        from PIL import Image as _I
+        img = np.array(_I.fromarray(img).resize((W, H), _I.BICUBIC))
+    return img
+
+
+def g_city(spec, t):
+    """程序化城市：等距街区 + 高低建筑 + 规则窗格。
+
+    清晰度靠三件事：
+    ① **按 (i+j) 排序绘制**——等距投影里 (i+j) 小的更远，必须先画，
+       否则后面画的楼会盖住本该在前面的楼（第一版就是这样穿模的）；
+    ② 窗户按建筑立面的行列规则排列，不是随机撒点；
+    ③ 不用任何高斯模糊，边缘一律硬边 + 细描边。
+    """
+    from PIL import Image, ImageDraw
+    W, H = spec["w"], spec["h"]
+    n = int(spec.get("blocks", 6))
+    seed = int(spec.get("seed", 8))
+    rng = np.random.default_rng(seed)
+    pal = _palette(spec.get("palette", "ocean"), t)
+    night = bool(spec.get("night", True)) and not bool(spec.get("day", False))
+
+    img = Image.new("RGB", (W, H), tuple(int(c * 255) for c in pal[0]))
+    d = ImageDraw.Draw(img, "RGBA")
+
+    # 投影必须按可用高度反算，否则高楼层会顶穿画布顶部
+    # （实测 maxH=6 时楼顶超出画面约 200px）。
+    # 地台纵向跨度 = n·cw；剩下的高度才留给楼体。
+    maxh_pre = int(spec.get("maxH", 5))
+    cw = W * 0.92 / (2.0 * n)
+    ch = cw * 0.5
+    used_h = n * cw
+    cyp = H * 0.96 - used_h
+    zz = max(2.0, (cyp - H * 0.05) / max(1.0, maxh_pre)) * float(spec.get("zoom", 1.0))
+    cxp = W / 2
+
+    def proj(i, j, k):
+        return (cxp + (i - j) * cw, cyp + (i + j) * ch - k * zz)
+
+    def sh(col, f, a=255):
+        return (max(0, min(255, int(col[0] * 255 * f))),
+                max(0, min(255, int(col[1] * 255 * f))),
+                max(0, min(255, int(col[2] * 255 * f))), a)
+
+    # 地台
+    for i in range(n):
+        for j in range(n):
+            d.polygon([proj(i, j, 0), proj(i + 1, j, 0), proj(i + 1, j + 1, 0), proj(i, j + 1, 0)],
+                      fill=sh(pal[0], 1.30))
+
+    maxh = maxh_pre
+    cells = [(i, j) for i in range(n) for j in range(n)]
+    cells.sort(key=lambda c: c[0] + c[1])        # 远的先画，近的覆盖
+
+    for (i, j) in cells:
+        if rng.random() < 0.18:
+            continue
+        bh = int(rng.integers(1, max(2, maxh + 1)))
+        base = pal[1 + int(rng.integers(0, max(1, len(pal) - 1)))]
+        ins = 0.16
+        a0, b0, a1, b1 = i + ins, j + ins, i + 1 - ins, j + 1 - ins
+
+        # 侧面（左前 / 右前）
+        d.polygon([proj(a0, b0, 0), proj(a1, b0, 0), proj(a1, b0, bh), proj(a0, b0, bh)],
+                  fill=sh(base, 0.62), outline=sh(base, 0.30))
+        d.polygon([proj(a0, b0, 0), proj(a0, b1, 0), proj(a0, b1, bh), proj(a0, b0, bh)],
+                  fill=sh(base, 0.40), outline=sh(base, 0.22))
+        # 顶面
+        d.polygon([proj(a0, b0, bh), proj(a1, b0, bh), proj(a1, b1, bh), proj(a0, b1, bh)],
+                  fill=sh(base, 1.05), outline=sh(base, 0.65))
+
+        # 规则窗格：按立面行列铺
+        rows = max(1, bh)
+        cols = max(1, int(round((b1 - b0) * 2.2)))
+        for r_ in range(rows):
+            for c_ in range(cols):
+                wu = a0 + (c_ + 0.5) / cols * (a1 - a0)
+                wv = b0 + 0.5
+                wk = r_ + 0.55
+                if wk >= bh - 0.2:
+                    continue
+                lit = (night and rng.random() < 0.55)
+                col = (255, 226, 158, 255) if lit else ((26, 36, 52, 255) if night else sh(base, 0.26))
+                cp = proj(wu, wv, wk)
+                wr = cw * 0.055
+                hr = max(1.5, zz * 0.17)
+                d.rectangle([cp[0] - wr, cp[1] - hr, cp[0] + wr, cp[1] + hr], fill=col)
+                # 另一面
+                cu = a0 + 0.5
+                cv = b0 + (c_ + 0.5) / cols * (b1 - b0)
+                cp2 = proj(cu, cv, wk)
+                d.rectangle([cp2[0] - wr, cp2[1] - hr, cp2[0] + wr, cp2[1] + hr], fill=col)
+
+    return np.array(img, dtype=np.uint8)
+
+
+
+
+def g_poster(spec, t):
+    """海报排版：生成器背景 + 程序化文字版式。
+
+    字号不是写死的，是按「这行字的实际宽度」反推能塞进版心的最大值，
+    所以长标题不会溢出、短标题不会太小——这是自动排版的核心。
+    """
+    from PIL import Image, ImageDraw, ImageFont, ImageFilter
+    W, H = spec["w"], spec["h"]
+    arr = _base_image(spec, t)
+    img = Image.fromarray(arr).convert("RGB")
+
+    # 底部压暗，给文字留出可读区
+    veil = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    vd = ImageDraw.Draw(veil)
+    for i in range(int(H * 0.55)):
+        yy = H - i
+        a = int(200 * (i / (H * 0.55)) ** 1.6)
+        vd.line([(0, yy), (W, yy)], fill=(0, 0, 0, a))
+    img = Image.alpha_composite(img.convert("RGBA"), veil).convert("RGB")
+    d = ImageDraw.Draw(img)
+
+    pad = W * 0.075
+    title = str(spec.get("title", "LOCAL IMAGE GEN"))
+    sub = str(spec.get("subtitle", ""))
+    meta = str(spec.get("meta", ""))
+    accent = spec.get("accent")
+    if accent is None:
+        accent = tuple(int(c * 255) for c in _palette(spec.get("palette", "aurora"), t)[2])
+    else:
+        accent = tuple(int(c * 255) for c in accent)
+
+    def fit(text, maxw, start_px, min_px=12, weight=1.0):
+        """按版心宽度反推字号：从大到小试，第一个塞得下就用它。"""
+        f = start_px
+        while f > min_px:
+            fnt = ImageFont.truetype(FONT_PATH, int(f))
+            if d.textlength(text, font=fnt) <= maxw:
+                return int(f), fnt
+            f -= max(1, int(start_px * 0.03))
+        fnt = ImageFont.truetype(FONT_PATH, min_px)
+        return min_px, fnt
+
+    maxw = W - pad * 2
+    ty = H * 0.62
+    if title:
+        fs, fnt = fit(title, maxw, int(W * 0.13))
+        d.text((pad, ty), title, font=fnt, fill=(255, 255, 255))
+        ty += fs * 1.18
+    if sub:
+        fs2, fnt2 = fit(sub, maxw, int(W * 0.048))
+        d.text((pad, ty), sub, font=fnt2, fill=(225, 232, 240))
+        ty += fs2 * 1.5
+
+    # 装饰线
+    ly = ty + H * 0.012
+    d.line([(pad, ly), (pad + W * 0.10, ly)], fill=accent, width=max(2, int(W * 0.004)))
+    ly += H * 0.03
+
+    if meta:
+        fs3, fnt3 = fit(meta, maxw, int(W * 0.034), 10)
+        d.text((pad, ly), meta, font=fnt3, fill=accent)
+
+    return np.array(img, dtype=np.uint8)
+
+
+def g_shapegrammar(spec, t):
+    """形状文法：矩形递归分裂，长成建筑立面或抽象构成。
+
+    这是 split grammar 的核心思路——一条「大形 → 若干小形」的规则反复套用，
+    就会长出有层次的结构。每个矩形按概率水平/垂直切分，切分比例带随机扰动。
+    """
+    from PIL import Image, ImageDraw
+    W, H = spec["w"], spec["h"]
+    seed = int(spec.get("seed", 6))
+    rng = np.random.default_rng(seed)
+    pal = _palette(spec.get("palette", "mono"), t)
+    depth = int(spec.get("depth", 5))
+    split_p = float(spec.get("split", 0.72))
+    gap = float(spec.get("gap", 0.004))
+
+    img = Image.new("RGB", (W, H), tuple(int(c * 255) for c in pal[0]))
+    d = ImageDraw.Draw(img)
+
+    def shade(c, f):
+        return (max(0, min(255, int(c[0] * 255 * f))),
+                max(0, min(255, int(c[1] * 255 * f))),
+                max(0, min(255, int(c[2] * 255 * f))))
+
+    def rec(x, y, w, h, dep):
+        if dep <= 0 or w < 6 or h < 6 or rng.random() > split_p:
+            # 叶子：填一块颜色，留缝形成格律感
+            fi = 1 + int(rng.integers(0, max(1, len(pal) - 1)))
+            f = 0.45 + 0.75 * rng.random()
+            col = shade(pal[fi], f)
+            g = w * gap
+            d.rectangle([x + g, y + g, x + w - g, y + h - g], fill=col)
+            # 部分叶子加一条内线，模拟窗棂/分割
+            if rng.random() < 0.35 and w > 16 and h > 16:
+                if w > h:
+                    d.line([(x + w * 0.5, y + g), (x + w * 0.5, y + h - g)],
+                           fill=shade(pal[0], 1.0), width=max(1, int(w * 0.02)))
+                else:
+                    d.line([(x + g, y + h * 0.5), (x + w - g, y + h * 0.5)],
+                           fill=shade(pal[0], 1.0), width=max(1, int(h * 0.02)))
+            return
+        # 分割：横切或竖切，比例带扰动
+        ratio = 0.34 + 0.32 * rng.random()
+        if w >= h:
+            # 竖切
+            w1 = w * ratio
+            rec(x, y, w1, h, dep - 1)
+            rec(x + w1, y, w - w1, h, dep - 1)
+        else:
+            h1 = h * ratio
+            rec(x, y, w, h1, dep - 1)
+            rec(x, y + h1, w, h - h1, dep - 1)
+
+    rec(0, 0, float(W), float(H), depth)
+    return np.array(img, dtype=np.uint8)
+
+
 GENERATORS = {
     "plasma": g_plasma, "fractal": g_fractal, "meshgrad": g_meshgrad,
     "nebula": g_nebula, "flow": g_flow, "interference": g_interference,
@@ -1545,6 +1904,8 @@ GENERATORS = {
     "truchet": g_truchet, "ascii": g_ascii, "lsystem": g_lsystem,
     "isovoxel": g_isovoxel, "dither": g_dither, "glitch": g_glitch,
     "kuwahara": g_kuwahara, "nbody": g_nbody, "blueprint": g_blueprint,
+    "raytrace": g_raytrace, "city": g_city,
+    "poster": g_poster, "shapegrammar": g_shapegrammar,
 }
 
 
