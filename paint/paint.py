@@ -327,6 +327,10 @@ def add_water(img, P, water_y, sun_x, sun_r, seed, refl=True, calm=1.0, t=0.0):
         width = sun_r * (0.45 + ty * 1.9)
         jit = np.sin(yy * 0.25 + xx * 0.012 + t * 6.0) * sun_r * 0.28 * ty
         ra = np.exp(-(((xx - sun_x - jit) / np.maximum(2.0, width)) ** 2) * 1.9) * (0.42 - ty * 0.26)
+        # 倒影在水面会散射：沿 x 做一次移动平均，
+        # 否则每一行的宽度差异会显出横向条纹（像扫描线）。
+        k = max(3, W // 90) | 1
+        ra = np.apply_along_axis(lambda r: np.convolve(r, np.ones(k) / k, mode="same"), 1, ra)
         ra *= (0.5 + 0.5 * value_noise(W, Hw, seed + 41, scale=30, octaves=3))
         cur = cur + ra[..., None] * np.array(P["water_lit"], dtype=np.float32) * 1.05
     hw4 = max(16, Hw // 4)

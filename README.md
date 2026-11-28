@@ -659,3 +659,20 @@ local-image-gen/
 ---
 
 <sub>本项目由 **极风工作室** 开发维护 · MIT License</sub>
+
+---
+
+## paint — 全能插画与动画引擎（子模块）
+
+`paint/` 目录是本仓库的第二套能力：**让任何语言模型都会画画**。
+
+模型只输出十几字段 JSON，引擎完成全部专业渲染——天空散射、大气透视、体积光、水面倒影、材质、胶片颗粒、色彩分级。六场景 × 八配色 × 五档画质，可直接变成无缝循环视频。
+
+```sh
+cd paint
+echo '{"scene":"space","mood":"cosmos"}' | python3 paint.py - -o art.png
+```
+
+详见 [paint/README.md](paint/README.md) 与 [paint/SKILL.md](paint/SKILL.md)。
+
+<sub>**极风工作室** · Jifeng Studio</sub>
